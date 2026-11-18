@@ -11,7 +11,7 @@ Stage = Literal[
     "answered", "no_answer", "search_failed", "ticket_status", "ticket_lookup_failed",
     "offer", "detail_requested", "summary_shown",
     "submitted", "submission_failed", "preparation_stopped",
-    "queued", "clarify", "already_submitted", "workflow_failed", "other",
+    "queued", "clarify", "already_submitted", "workflow_failed", "clarification", "out_of_scope", "other",
 ]
 
 
@@ -35,6 +35,7 @@ class TurnSheet(TypedDict):
     ticket_number: str | None       # only when the submission succeeded
     existing_ticket: str | None     # already_submitted: the customer's ticket that has this problem
     clarification_question: str | None  # clarify: the question the ticket workflow needs answered
+    clarification_need: str | None  # the Router's two readings of an ambiguous message
     current_issue: str | None       # the active issue and what it is waiting for, stated so the model need not work it out
     urgent: bool                    # the active issue is urgent: its summary is ready as soon as the offer is accepted
     next_in_queue: str | None       # the queued issues, in order
@@ -116,6 +117,10 @@ def build_turn_sheet(state: AgentState, language: str) -> TurnSheet:
         stage = "preparation_stopped"
     elif action in {"offer", "queued", "clarify", "already_submitted", "workflow_failed"}:
         stage = action
+    elif intent == "other" and state.get("clarification_need"):
+        stage = "clarification"  # the Router could not tell which request this is; the reply asks
+    elif intent == "other" and state.get("out_of_scope"):
+        stage = "out_of_scope"  # the Router found the request outside support scope
     elif intent == "other":
         stage = "other"
     elif outcome == "failed":
@@ -155,13 +160,15 @@ def build_turn_sheet(state: AgentState, language: str) -> TurnSheet:
         existing_ticket=(f"{op['existing_ticket']} (title: «{op['existing_ticket_title']}»)"
                          if op.get("existing_ticket") and op.get("existing_ticket_title") else op.get("existing_ticket")),
         clarification_question=op.get("clarification_question"),
+        clarification_need=state.get("clarification_need"),
         current_issue=_current_issue(state, language),
         urgent=bool((state.get("active_issue") or {}).get("urgent")),
         next_in_queue=", ".join(f"«{i.get('description')}»" for i in state.get("pending_issues") or []) or None,
         pending_kind=getattr(pending, "kind", None),
         pending_item=getattr(pending, "item", None),
+        # A clarification question takes this reply; the pending step stays as it is.
         remind_pending=bool(pending) and intent != "pending_response" and not op
-                       and state.get("input_event") != "submit",
+                       and state.get("input_event") != "submit" and not state.get("clarification_need"),
         draft=({key: draft.get(key) for key in ("title_customer", "queue", "type", "subtype", "priority", "missing")}
                if draft and pending else None),
         explicit_ticket_request=bool(state.get("explicit_ticket_request")),

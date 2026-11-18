@@ -41,12 +41,20 @@ class ResponsePacket(BaseModel):
     sources: list[str] = []
 
 
+CLARIFICATION_NEED = ("A string or null: the missing distinction to clarify; null when no clarification is needed; "
+                      "never a boolean.")
+OUT_OF_SCOPE = ("true only with intent other when the request is outside support scope, so Respond explains the "
+                "boundary; false for every other message, and when clarification_need is given.")
+
+
 class RouterDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     intent: Literal["question", "pending_response", "ticket_enquiry", "needs_ticket", "other"]
     next_target: Literal["search", "ticket_operator", "ticket_enquiry", "respond"]
     explicit_ticket_request: bool
+    clarification_need: str | None = Field(default=None, description=CLARIFICATION_NEED)
+    out_of_scope: bool = Field(default=False, description=OUT_OF_SCOPE)
     reason: str
 
 
@@ -56,6 +64,8 @@ class RouterDecisionWithoutPending(BaseModel):
     intent: Literal["question", "ticket_enquiry", "needs_ticket", "other"]
     next_target: Literal["search", "ticket_operator", "ticket_enquiry", "respond"]
     explicit_ticket_request: bool
+    clarification_need: str | None = Field(default=None, description=CLARIFICATION_NEED)
+    out_of_scope: bool = Field(default=False, description=OUT_OF_SCOPE)
     reason: str
 
 

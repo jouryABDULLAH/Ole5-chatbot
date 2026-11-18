@@ -41,7 +41,9 @@ class AgentState(MessagesState, total=False):
     response_packet: ResponsePacket | None
     route_reason: str | None
     explicit_ticket_request: bool
-    
+    clarification_need: str | None  # the Router's two readings of an ambiguous message; Respond asks which one
+    out_of_scope: bool  # the Router found the request outside support scope; Respond explains the boundary
+
     current_request: str | None
     
     search_scope: Literal["product", "outside_scope"] | None
@@ -99,6 +101,8 @@ def initial_state(identity: Identity) -> AgentState:
         response_packet=None,
         route_reason=None,
         explicit_ticket_request=False,
+        clarification_need=None,
+        out_of_scope=False,
         current_request=None,
         search_scope=None,
         search_result=None,

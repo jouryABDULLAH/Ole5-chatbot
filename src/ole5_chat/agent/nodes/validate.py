@@ -77,7 +77,7 @@ def _grounding_input(state: AgentState, sheet: TurnSheet, reply: str, passages: 
         ("About", config.about.get(language)), ("Support hours", config.support_hours.get(language)),
         ("Support channel", config.support_channel.get(language)), ("Reply channel", config.reply_channel.get(language)),
     ) if value) or "none"
-    assistant = (f"Identity: {config.persona.identity}\nProduct scope: {config.scope or config.name}\n"
+    assistant = (f"Identity: {config.persona.identity}\nProduct scope: {config.grounding_scope or config.scope or config.name}\n"
                  f"Capabilities: {CAPABILITIES}\nAccount access: {ACCOUNT_ACCESS}")
     workflow = "\n".join(f"{label}: {sheet[key]}" for key, label in (
         ("operator", "Ticket workflow this turn"), ("search", "Search"), ("issue", "Request acted on"),
@@ -89,6 +89,7 @@ def _grounding_input(state: AgentState, sheet: TurnSheet, reply: str, passages: 
         ("next_issue", "Next request, now offered"), ("next_in_queue", "Requests in the queue"),
         ("ticket_number", "Ticket created, number"), ("existing_ticket", "Ticket already submitted, number"),
         ("clarification_question", "Question the workflow needs answered"),
+        ("clarification_need", "Clarification need (the reply asks which reading is meant)"),
     ) if sheet.get(key))
     numbered = "\n".join(f"[{number}] {sentence}" for number, sentence in enumerate(sentences(reply), 1))
     return (f"Passages the reply's author saw (it need not use them all):\n{_evidence(passages)}\n\n"

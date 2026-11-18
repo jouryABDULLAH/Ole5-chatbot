@@ -23,6 +23,8 @@ def finalize_node(state: AgentState) -> dict:
         "input_event": None,
         "route_reason": None,
         "explicit_ticket_request": False,
+        "clarification_need": None,
+        "out_of_scope": False,
         "current_request": None,
         "current_references": [],
         "search_queries": [],

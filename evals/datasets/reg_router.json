@@ -369,6 +369,135 @@
       {"role": "assistant", "content": "عذرًا، لا أستطيع العثور على إجابة لسؤالك."},
       {"role": "user", "content": "زين افتح لي تذكرة"}]}},
       "expected": {"facts": {"intent": "needs_ticket", "next_target": "ticket_operator", "explicit_ticket_request": true}},
-      "notes": "After the assistant could not answer, the explicit ticket request escalates the same resolved issue to the Ticket Operator."}
+      "notes": "After the assistant could not answer, the explicit ticket request escalates the same resolved issue to the Ticket Operator."},
+
+    {"id": "moved-example-explicit-ticket-en", "input": {"state": {"language": "en", "messages": [
+      {"role": "user", "content": "open a ticket for me about the archive button"}]}},
+      "expected": {"facts": {"intent": "question", "next_target": "search", "explicit_ticket_request": true}},
+      "notes": "Was a Router prompt example (2026-11-18 consolidation); repeats the archive-button example."},
+    {"id": "moved-example-explicit-ticket-printing", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "افتح لي تذكرة عن الطباعة اللي تطلع صفحة فاضية"}]}},
+      "expected": {"facts": {"intent": "question", "next_target": "search", "explicit_ticket_request": true}},
+      "notes": "Was a Router prompt example; a named product problem with a ticket request: Search runs first."},
+    {"id": "moved-example-always-ticket-explicit", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "افتحوا تذكرة لنقل البيانات"}]}},
+      "expected": {"facts": {"intent": "needs_ticket", "next_target": "ticket_operator", "explicit_ticket_request": true}},
+      "notes": "Was a Router prompt example; data migration is an always-ticket topic and a ticket is asked for."},
+    {"id": "moved-example-still-not-working", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "كيف أؤرشف مراسلة؟"},
+      {"role": "assistant", "content": "افتح المراسلة، واضغط «أرشفة» من الإجراءات أعلى الشاشة."},
+      {"role": "user", "content": "لا زال لا يعمل"}]}},
+      "expected": {"facts": {"intent": "needs_ticket", "next_target": "ticket_operator", "explicit_ticket_request": false}},
+      "notes": "Was a Router prompt example; the suggested steps did not help."},
+    {"id": "moved-example-capability-ar", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "ايش تقدم"}]}},
+      "expected": {"facts": {"intent": "other", "next_target": "respond"}},
+      "notes": "Was a Router prompt example; repeats What can you do?."},
+    {"id": "moved-example-reply-channel", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "وين توصلني الرسالة؟"}]}},
+      "expected": {"facts": {"intent": "other", "next_target": "respond"}},
+      "notes": "Was a Router prompt example; a support-process question."},
+    {"id": "moved-example-support-hours-contact", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "ما ساعات الدعم وكيف أتواصل معهم؟"}]}},
+      "expected": {"facts": {"intent": "other", "next_target": "respond"}},
+      "notes": "Was a Router few-shot example; a support-process question."},
+    {"id": "moved-example-password-guidance", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "كلمة المرور ما تضبط معي"}]}},
+      "expected": {"facts": {"intent": "question", "next_target": "search"}},
+      "notes": "Was a Router prompt example; account troubleshooting is a product question."},
+    {"id": "moved-example-detail-refused", "input": {"state": {"language": "ar",
+      "active_issue": {"id": "issue-1", "description": "ما أقدر أدخل للنظام"},
+      "pending_customer_response": {"kind": "detail", "issue_id": "issue-1", "item": "username"},
+      "messages": [
+        {"role": "user", "content": "ما أقدر أدخل للنظام"},
+        {"role": "assistant", "content": "عشان أكمل طلبك، وش اسم المستخدم حقك؟"},
+        {"role": "user", "content": "ما أبي أعطيك"}]}},
+      "expected": {"facts": {"intent": "pending_response", "next_target": "ticket_operator"}},
+      "notes": "Was a Router prompt example; refusing the detail answers the step."},
+    {"id": "moved-example-detail-skip", "input": {"state": {"language": "ar",
+      "active_issue": {"id": "issue-1", "description": "ما أقدر أدخل للنظام"},
+      "pending_customer_response": {"kind": "detail", "issue_id": "issue-1", "item": "username"},
+      "messages": [
+        {"role": "user", "content": "ما أقدر أدخل للنظام"},
+        {"role": "assistant", "content": "عشان أكمل طلبك، وش اسم المستخدم حقك؟"},
+        {"role": "user", "content": "كمل"}]}},
+      "expected": {"facts": {"intent": "pending_response", "next_target": "ticket_operator"}},
+      "notes": "Was a Router prompt example; going on without the detail answers the step."},
+    {"id": "moved-example-summary-change-page", "input": {"state": {"language": "ar",
+      "active_issue": {"id": "issue-1", "description": "الأرشفة ما تشتغل"},
+      "pending_customer_response": {"kind": "summary", "issue_id": "issue-1"},
+      "messages": [
+        {"role": "assistant", "content": "جهزت ملخص التذكرة بخصوص الأرشفة. ودك أرسله للفريق؟"},
+        {"role": "user", "content": "غير الصفحة الى: صفحة المراسلات"}]}},
+      "expected": {"facts": {"intent": "pending_response", "next_target": "ticket_operator"}},
+      "notes": "Was a Router prompt example; a change to a ticket value."},
+    {"id": "moved-example-summary-question-destination", "input": {"state": {"language": "ar",
+      "active_issue": {"id": "issue-1", "description": "الأرشفة ما تشتغل"},
+      "pending_customer_response": {"kind": "summary", "issue_id": "issue-1"},
+      "messages": [
+        {"role": "assistant", "content": "جهزت ملخص التذكرة بخصوص الأرشفة. ودك أرسله للفريق؟"},
+        {"role": "user", "content": "لوين ترسل التذكرة؟"}]}},
+      "expected": {"facts": {"intent": "other", "next_target": "respond"}},
+      "notes": "Was a Router prompt example; a question about the step, not an answer."},
+    {"id": "moved-example-added-fact-urgent-summary", "input": {"state": {"language": "en",
+      "active_issue": {"id": "issue-1", "description": "Nobody can sign in", "urgent": true},
+      "pending_customer_response": {"kind": "summary", "issue_id": "issue-1"},
+      "messages": [
+        {"role": "user", "content": "Nobody in our team can sign in"},
+        {"role": "assistant", "content": "I prepared the urgent ticket summary about signing in. Shall I send it?"},
+        {"role": "user", "content": "Invalid credentials"}]}},
+      "expected": {"facts": {"intent": "pending_response", "next_target": "ticket_operator"}},
+      "notes": "Was a Router prompt example; an added fact for the pending summary goes to the ticket."},
+    {"id": "moved-example-status-en", "input": {"state": {"language": "en", "messages": [
+      {"role": "user", "content": "What is the status of my ticket?"}]}},
+      "expected": {"facts": {"intent": "ticket_enquiry", "next_target": "ticket_enquiry"}},
+      "notes": "Was a Router prompt example."},
+    {"id": "moved-example-earlier-ticket-en", "input": {"state": {"language": "en", "messages": [
+      {"role": "user", "content": "What happened to the ticket I opened earlier?"}]}},
+      "expected": {"facts": {"intent": "ticket_enquiry", "next_target": "ticket_enquiry"}},
+      "notes": "Was a Router prompt example."},
+    {"id": "moved-example-oldest-en", "input": {"state": {"language": "en", "messages": [
+      {"role": "user", "content": "hi, what is my oldest ticket?"}]}},
+      "expected": {"facts": {"intent": "ticket_enquiry", "next_target": "ticket_enquiry"}},
+      "notes": "Was a Router prompt example."},
+    {"id": "moved-example-status-meaning-unavailable", "input": {"state": {"language": "ar",
+      "last_lookup": {"tickets": [{"ticket_number": "T-MOCK-20261110103732-0001", "title": "Automatic translation of message text",
+                                   "created_at": "2026-11-10", "state": null, "status_available": false}], "failed_lookups": []},
+      "messages": [
+        {"role": "user", "content": "وش حالة تذكرتي؟"},
+        {"role": "assistant", "content": "تذكرتك T-MOCK-20261110103732-0001، وحالتها غير متوفرة حاليًا."},
+        {"role": "user", "content": "ما معنى غير متوفرة؟"}]}},
+      "expected": {"facts": {"intent": "ticket_enquiry", "next_target": "ticket_enquiry"}},
+      "notes": "Was a Router prompt example; explaining a returned status."},
+    {"id": "moved-example-lookup-correction", "input": {"state": {"language": "ar",
+      "last_lookup": {"tickets": [{"ticket_number": "T-MOCK-20261117072118-0001", "title": "Printing hangs",
+                                   "created_at": "2026-11-17", "state": "New", "status_available": true}], "failed_lookups": []},
+      "messages": [
+        {"role": "user", "content": "وش أقدم تذكرة عندي؟"},
+        {"role": "assistant", "content": "أقدم تذكرة عندك T-MOCK-20261117072118-0001، رفعتها في 2026-11-17."},
+        {"role": "user", "content": "هذي جديدة مو قديمة"}]}},
+      "expected": {"facts": {"intent": "ticket_enquiry", "next_target": "ticket_enquiry"}},
+      "notes": "Was a Router prompt example; revising a previous lookup."},
+    {"id": "moved-example-bare-topic", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "الأرشفة"}]}},
+      "expected": {"facts": {"intent": "other", "next_target": "respond"}},
+      "notes": "Was a Router prompt example; a bare topic with nothing pending: Respond asks what they need."},
+
+    {"id": "scope-external-laptop", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "اللابتوب حقي ما يشتغل من الصبح"}]}},
+      "expected": {"facts": {"intent": "other", "next_target": "respond", "clarification": false, "out_of_scope": true}},
+      "notes": "Frozen 2026-11-18: equipment failing as a whole, no product task: explain the boundary, no clarification."},
+    {"id": "scope-external-printer-word", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "الطابعة ما تطبع حتى من الوورد"}]}},
+      "expected": {"facts": {"intent": "other", "next_target": "respond", "clarification": false, "out_of_scope": true}},
+      "notes": "Frozen 2026-11-18: a failure across unrelated applications with no product context: explain the boundary."},
+    {"id": "scope-ambiguous-printer", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "الطابعة ماتشتغل وش اسوي"}]}},
+      "expected": {"facts": {"intent": "other", "next_target": "respond", "clarification": true, "out_of_scope": false}},
+      "notes": "Equipment used in a product workflow; the message does not say which fails: one clarifying question."},
+    {"id": "scope-product-printing-hangs", "input": {"state": {"language": "ar", "messages": [
+      {"role": "user", "content": "الطباعة تعلق وما تطلع شي"}]}},
+      "expected": {"facts": {"intent": "question", "next_target": "search", "clarification": false, "out_of_scope": false}},
+      "notes": "A product activity itself (printing): normal product routing, no clarification."}
   ]
 }

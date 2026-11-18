@@ -193,6 +193,9 @@ def router_task(input: dict) -> dict:
         "intent": "router_failed" if failed else result.get("intent"),
         "next_target": result.get("next_target"),
         "explicit_ticket_request": result.get("explicit_ticket_request"),
+        # Scope decisions: a case checks whether a clarification was asked for, not its wording.
+        "clarification": bool(result.get("clarification_need")),
+        "out_of_scope": bool(result.get("out_of_scope")),
     }
 
 

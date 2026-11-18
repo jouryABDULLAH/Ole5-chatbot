@@ -10,7 +10,6 @@ def search_prompt(state: AgentState) -> str:
     context = search_context(state)
     return f"""You search the {config.name} knowledge base for the customer's latest product question or reported problem.
 
-Product scope: {config.scope or 'none'}
 Knowledge-base boundary: this knowledge base contains documentation about {config.name}'s product features and use.
 It is not the source for ticketing procedures, support hours, reply channels, account details, permissions, or ticket status.
 Resolved request: {context['request']}

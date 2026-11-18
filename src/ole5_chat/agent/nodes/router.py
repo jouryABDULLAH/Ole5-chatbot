@@ -89,7 +89,11 @@ def router_node(state: AgentState) -> dict:
         "next_target": router_result.next_target,
         "route_reason": router_result.reason,
         "explicit_ticket_request": router_result.explicit_ticket_request,
+        "clarification_need": router_result.clarification_need if router_result.intent == "other" else None,
     }
+    # A clarification question comes first: the request may still turn out to be in scope.
+    update["out_of_scope"] = (router_result.intent == "other" and router_result.out_of_scope
+                              and not update["clarification_need"])
     # The step the customer's message answers, kept so the return pass can tell it from a step a worker creates.
     update["pending_before_worker"] = pending
     if update["next_target"] == "respond":

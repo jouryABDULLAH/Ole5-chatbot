@@ -66,6 +66,7 @@ def test_router_prompt_labels_latest_message_and_pending_context():
     assert "Previous assistant message: What browser do you use?" in prompt
     assert "Pending customer response:" in prompt
     assert "Do not choose a ticket operation" in prompt
+    assert "{{" not in prompt  # the prompt is a Markdown template now: every placeholder was filled
 
 
 def test_router_node_writes_decision_fields():
@@ -81,6 +82,8 @@ def test_router_node_writes_decision_fields():
         "next_target": "search",
         "route_reason": "Product question needs knowledge search.",
         "explicit_ticket_request": False,
+        "clarification_need": None,  # only an other decision carries one
+        "out_of_scope": False,
         "pending_before_worker": None,  # the step the message answered, for the return pass
     }
 
@@ -136,7 +139,7 @@ def test_other_route_does_not_rehydrate_stale_ticket_result():
                  ticket_result={"submission_succeeded": False})
     decision = type("Decision", (), {
         "intent": "other", "next_target": "respond", "explicit_ticket_request": False,
-        "reason": "Prompt-injection request is outside scope.",
+        "clarification_need": None, "out_of_scope": False, "reason": "Prompt-injection request is outside scope.",
     })()
     with patch("ole5_chat.agent.nodes.router.llm.structured", return_value=decision):
         result = router_node(state)

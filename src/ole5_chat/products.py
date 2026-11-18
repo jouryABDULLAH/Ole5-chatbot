@@ -26,6 +26,8 @@ class ProductConfig(BaseModel):
     name: str
     # What the product is and what the assistant helps with: the router and the persona judge messages against it.
     scope: str = ""
+    # The short product description the grounding check reads; without it, the check reads scope.
+    grounding_scope: str = ""
     persona: Persona
     always_ticket: list[str] = []
     urgent_when: list[str] = []
