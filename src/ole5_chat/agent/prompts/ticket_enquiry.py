@@ -63,7 +63,8 @@ Do not answer the customer and do not create or offer a new ticket.
 
 Choose action:
 - lookup_status: ticket data was requested or retrieved;
-- explain_status: the customer asks what an identified status means;
+- explain_status: the customer asks what an identified status means, and that status was already shown in the
+  conversation. Asking for the status of a ticket that was shown without one is lookup_status for that ticket;
 - clarify: the requested ticket cannot be identified safely.
 
 For explain_status, resolve the referenced status from the conversation context supplied here, including the

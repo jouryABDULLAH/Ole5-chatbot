@@ -76,7 +76,9 @@ def submit(state: ChatState, api: TicketApi) -> tuple[dict, list[str]]:
 
     created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     sheets.add_ticket({"ticket_id": created["TicketID"], "ticket_number": created["TicketNumber"],
-                       "customer_email": who.email, "product": who.product, "title": draft.title,
+                       # The customer's language, for lookups shown to them; the ticket system keeps the English one.
+                       "customer_email": who.email, "product": who.product,
+                       "title": draft.title_customer or draft.title,
                        "created_at": created_at, "summary": draft.summary})
     for f in state["attachments"]:
         sheets.add_attachment({"ticket_number": created["TicketNumber"], "file_name": f["file_name"],

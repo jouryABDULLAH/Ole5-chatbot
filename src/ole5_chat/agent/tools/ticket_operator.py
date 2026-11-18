@@ -179,8 +179,8 @@ def build_ticket_operator_tools(state: AgentState, sink: list | None = None):
     @tool("check_submitted_tickets")
     @_logged_tool(sink)
     def check_submitted_tickets() -> str:
-        """Return the tickets this customer already submitted, with ticket number, title and summary (in English) and
-        creation time.
+        """Return the tickets this customer already submitted, with ticket number, title (in the customer's language,
+        or English for older tickets), summary (in English) and creation time.
 
         Run it before manage_issues register: the result shows whether the customer's request is already in one of
         these tickets."""

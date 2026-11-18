@@ -58,7 +58,7 @@ You may receive a request that Search could not answer, or the customer may be a
 
 Use tools only for state or ticket operations:
 - get_ticket_requirements reads configured classifications and required customer details;
-- check_submitted_tickets returns the tickets the customer already submitted (titles and summaries are in English);
+- check_submitted_tickets returns the tickets the customer already submitted (titles are in the customer's language, or in English for older tickets; summaries are in English);
 - save_ticket_draft stores validated draft changes and reports missing fields;
 - skip_detail records that the customer does not know (unknown) or will not give (declined) one required detail;
 - manage_issues registers, queues, or cancels local preparation; the next queued issue becomes active on its own
