@@ -43,16 +43,23 @@ def test_intent_examples_are_rendered_and_prompt_sections_are_separate(has_pendi
         current["pending_customer_response"] = PendingCustomerResponse(kind="offer", issue_id="test")
     prompt = router_prompt(current)
     name = products.load("OLE5").name
-    for intent, examples in ROUTER_EXAMPLES.items():
-        if intent != "pending_response" or has_pending:
-            assert examples.replace("{product}", name) in prompt
+    for where, message, decision, why in ROUTER_EXAMPLES:
+        rendered = f"- {f'({where}) ' if where else ''}«{message}» → {decision}: {why}".replace("{product}", name)
+        if not decision.startswith("pending_response") or has_pending:
+            assert rendered in prompt
+        else:
+            assert rendered not in prompt
+    assert "{{" not in prompt
+    assert "courtesy_only" in prompt
+    assert "clarification_need" not in prompt
+    assert "out_of_scope" not in prompt
     assert "intent=question → next_target=search" in prompt
     assert "intent=other → next_target=respond" in prompt
     assert "database connection string" not in prompt
     assert "500 error" not in prompt
     assert "requires_more_info" not in prompt
     assert "+Return" not in prompt
-    assert prompt.count("## CHOOSING THE NEXT TARGET") == 1
+    assert prompt.count("## NEXT TARGET") == 1
     lines = prompt.splitlines()
     for index, line in enumerate(lines):
         if line.startswith("##"):

@@ -10,6 +10,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"ole5_chat.agent.prompts" = ["router_first_pass.md"]
+
 [tool.evalkit]
 # evals = "evals"                  # folder with task.py and datasets/<suite>.json
 # prefix = "Ole5-chatbot"          # Phoenix dataset and prompt names (default: [project] name, else the folder)
