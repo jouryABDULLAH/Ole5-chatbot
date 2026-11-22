@@ -366,6 +366,25 @@ def _ticket_operator_node(state: AgentState) -> dict:
     working["created_tickets"] = list(state.get("created_tickets", []))
     report = ""
     results: list[dict] = []
+
+    if state.get("input_event") == "submit":
+        # A Submit button is already an explicit confirmation of the displayed summary. The tool owns all
+        # eligibility checks, so there is no need to spend a model call deciding which tool to invoke.
+        try:
+            tools = build_ticket_operator_tools(working, results)
+            submit = next(tool for tool in tools if tool.name == "submit_ticket")
+            issue_id = (working.get("active_issue") or {}).get("id", "")
+            draft_version = int(working.get("summary_delivered_version") or 0)
+            submit.invoke({"issue_id": issue_id, "draft_version": draft_version})
+            report = json.dumps(results, ensure_ascii=False)
+        except Exception as exc:
+            log.error("ERROR ticket_operator direct submit failed: %s", exc)
+            report = json.dumps([*results, {"tool_agent_error": str(exc)}], ensure_ascii=False)
+
+        completion = _completion_from_tools(working, report)
+        log.info("ticket_operator direct submit completion action=%s", completion.action)
+        return _apply_completion(working, completion, report)
+
     search_handoff = state.get("last_worker") == "search" and state.get("search_outcome") in {"partial", "no_answer"}
     agent = None
     messages = list(state.get("messages", []))

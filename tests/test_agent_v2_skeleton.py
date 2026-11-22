@@ -276,6 +276,36 @@ def test_operator_submit_success_records_ticket_and_clears_active_issue(model, o
     assert result["pending_customer_response"] is None
 
 
+def test_submit_button_calls_submit_tool_without_creating_operator_agent(model, monkeypatch):
+    state = _summary_state({
+        "product": "Ole5", "queue": "General Support", "type": "Bug", "subtype": "Other",
+        "reason": "Archive button fails", "priority": "P3", "title": "Archive button fails",
+        "summary": "The archive button fails.", "classified": True, "required": {}, "missing": [],
+    })
+    state["input_event"] = "submit"
+    with patch("ole5_chat.tickets.submit.submit", return_value=(
+            {"ticket_number": "T1", "ticket_id": "1", "created_at": "now"}, [])), \
+            patch("ole5_chat.tickets.client.ticket_client", return_value=object()), \
+            patch("ole5_chat.agent.nodes.ticket_operator.create_agent", side_effect=AssertionError("agent created")):
+        result = ticket_operator_node(state)
+    assert result["ticket_result"]["submission_succeeded"] is True
+    assert result["ticket_operator_result"]["action"] == "submitted"
+    assert result["created_tickets"][0]["ticket_number"] == "T1"
+
+
+def test_submit_button_refusal_keeps_summary_and_does_not_call_ticket_api(model, monkeypatch):
+    state = _summary_state({"product": "Ole5", "required": {}, "missing": []})
+    state["input_event"] = "submit"
+    state["draft_version"] = 2
+    with patch("ole5_chat.tickets.submit.submit", side_effect=AssertionError("API called")), \
+            patch("ole5_chat.tickets.client.ticket_client", return_value=object()), \
+            patch("ole5_chat.agent.nodes.ticket_operator.create_agent", side_effect=AssertionError("agent created")):
+        result = ticket_operator_node(state)
+    assert result["ticket_result"]["submission_succeeded"] is False
+    assert result["pending_customer_response"].kind == "summary"
+    assert result["summary_shown"] is True
+
+
 def test_interpreter_failure_after_submit_still_reports_the_created_ticket(model, operator_model):
     state = _summary_state({
         "product": "Ole5", "queue": "General Support", "type": "Bug", "subtype": "Other",
