@@ -1,6 +1,7 @@
 """Look up the customer's tickets.
 
-A tool agent calls the ticket tools, the interpreter picks the tickets the customer asked about, and code builds the
+A tool agent calls the ticket tools; when their results leave only one reading code picks the tickets the customer
+asked about, otherwise the interpreter picks them or asks which one; and code builds the
 result from the tool results recorded during the run. A lookup that could not be completed is lookup_failed, never
 an empty or missing ticket."""
 
@@ -232,6 +233,25 @@ def _numbers(sink: list) -> set[str]:
     return numbers - {""}
 
 
+def _selection_from_tools(state: AgentState, sink: list) -> list[str] | None:
+    """The tickets asked about when the tool results leave only one reading; None leaves the choice, and clarify, to
+    the interpreter. That is one reading when: every number fetched is written in the customer's message (they gave
+    it), or the list and find tools returned at most one ticket and nothing else was fetched (the oldest or latest
+    with limit=1, a single title or date match, or none at all). Several possible tickets, or a number taken from the
+    conversation, go to the interpreter."""
+    if not sink or any("error" in call for call in sink):
+        return None
+    lists = [call for call in sink if call["name"] in LIST_TOOLS]
+    fetched = list(dict.fromkeys(call["args"]["ticket_number"] for call in sink if call["name"] == "get_ticket"))
+    if not lists:
+        message = next((str(m.content) for m in reversed(state.get("messages", [])) if m.type == "human"), "")
+        return fetched if all(_key(n) in message.casefold() for n in fetched) else None
+    numbers = list(dict.fromkeys(t["ticket_number"] for call in lists for t in call["result"]["tickets"]))
+    if len(numbers) <= 1 and {_key(n) for n in fetched} <= {_key(n) for n in numbers}:
+        return numbers
+    return None
+
+
 def _selection_check(sink: list):
     """The selection must come from this turn's tool results, and a lookup that returned tickets must select some.
     A clarify after get_ticket found a ticket is sent back once; kept a second time, it stands."""
@@ -347,18 +367,23 @@ def _ticket_enquiry_node(state: AgentState) -> dict:
         # Nothing was retrieved, so there is nothing to interpret.
         return {"ticket_enquiry_result": _failed(error)}
 
-    try:
-        completion = llm.structured(
-            ticket_enquiry_structured_prompt(state, sink, error),
-            [],
-            TicketEnquiryCompletion,
-            node="ticket_enquiry",
-            check=_selection_check(sink),
-        )
-    except llm.ModelFailed as exc:
-        # Includes a lookup whose selection still failed its check: it is not trusted. See _selection_from_tools.
-        log.error("ERROR ticket_enquiry result interpretation failed: %s", exc)
-        return {"ticket_enquiry_result": _failed(f"result interpretation failed: {exc}")}
+    selected = None if error else _selection_from_tools(state, sink)
+    if selected is not None:
+        completion = TicketEnquiryCompletion(action="lookup_status", reason="the tool results identify the tickets",
+                                             selected_ticket_numbers=selected)
+    else:
+        try:
+            completion = llm.structured(
+                ticket_enquiry_structured_prompt(state, sink, error),
+                [],
+                TicketEnquiryCompletion,
+                node="ticket_enquiry",
+                check=_selection_check(sink),
+            )
+        except llm.ModelFailed as exc:
+            # Includes a lookup whose selection still failed its check: it is not trusted.
+            log.error("ERROR ticket_enquiry result interpretation failed: %s", exc)
+            return {"ticket_enquiry_result": _failed(f"result interpretation failed: {exc}")}
 
     result = _result(state, completion, sink, error)
     log.info("ticket_enquiry completion action=%s outcome=%s tickets=%d failed_lookups=%d reason=%r",

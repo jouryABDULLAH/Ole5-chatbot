@@ -146,17 +146,19 @@ def test_a_failed_lookup_is_kept_even_when_it_was_not_selected(model, operator_m
     operator_model.call("get_ticket", ticket_number="T-1")
     operator_model.call("get_ticket", ticket_number="T-9")
     model.add(_selected("T-1"))  # the interpreter forgot T-9
-    result = _run("Check T-1 and T-9")
+    # The numbers are not in the message (taken from the conversation), so the interpreter selects (2026-11-23).
+    result = _run("Check both of them")
     assert result["outcome"] == "partial"
     assert result["failed_lookups"] == [{"ticket_number": "T-9", "reason": "not_found"}]
 
 
 def test_clarify_after_the_ticket_was_found_is_sent_back_once(model, operator_model, rows, api):
-    operator_model.call("list_tickets", order="oldest_first", limit=1)
+    # Since 2026-11-23 the oldest ticket by list_tickets limit=1 is selected in code; a number the agent took from the
+    # conversation still reaches the interpreter, and its check.
     operator_model.call("get_ticket", ticket_number="T-2")
     model.add(TicketEnquiryCompletion(action="clarify", reason="no number given", clarification_question="Which?"),
               _selected("T-2"))
-    result = _run("وش اقدم تذكرة عندي؟")
+    result = _run("وش حالة تذكرتي القديمة؟")
     assert "get_ticket found ['T-2']" in model.problems[0]
     assert result["outcome"] == "found" and [t["ticket_number"] for t in result["tickets"]] == ["T-2"]
 
@@ -247,8 +249,8 @@ def test_status_api_failure_keeps_the_ticket_without_its_status(model, operator_
 def test_one_ticket_found_and_one_not_found_keeps_both(model, operator_model, rows, api):
     operator_model.call("get_ticket", ticket_number="T-1")
     operator_model.call("get_ticket", ticket_number="T-9")
-    model.add(_selected("T-1", "T-9"))
     result = _run("What is the status of T-1 and T-9?")
+    assert not _interpreted(model)  # the customer gave both numbers: code selects them (2026-11-23)
     assert result["outcome"] == "partial"
     assert [t["ticket_number"] for t in result["tickets"]] == ["T-1"]
     assert result["failed_lookups"] == [{"ticket_number": "T-9", "reason": "not_found"}]
@@ -256,15 +258,14 @@ def test_one_ticket_found_and_one_not_found_keeps_both(model, operator_model, ro
 
 def test_every_ticket_not_found_is_not_found(model, operator_model, rows, api):
     operator_model.call("get_ticket", ticket_number="T-9")
-    model.add(_selected("T-9"))
     result = _run("What is the status of T-9?")
+    assert not _interpreted(model)
     assert result["action"] == "lookup_status" and result["outcome"] == "not_found"
     assert result["failed_lookups"] == [{"ticket_number": "T-9", "reason": "not_found"}]
 
 
 def test_another_customers_ticket_is_not_found(model, operator_model, rows, api):
     operator_model.call("get_ticket", ticket_number="T-4")
-    model.add(_selected("T-4"))
     result = _run("What is the status of T-4?")
     assert result["outcome"] == "not_found" and result["tickets"] == []
     api.get.assert_not_called()
@@ -272,17 +273,50 @@ def test_another_customers_ticket_is_not_found(model, operator_model, rows, api)
 
 def test_no_tickets_is_empty_only_after_a_successful_list(model, operator_model, api):
     operator_model.call("list_tickets")
-    model.add(_selected())
     with patch.object(ticket_enquiry.sheets, "tickets", return_value=[]):
         result = _run("Show my tickets")
+    assert not _interpreted(model)  # nothing returned: nothing to choose (2026-11-23)
     assert result["action"] == "lookup_status" and result["outcome"] == "empty"
 
 
 def test_a_title_search_with_no_match_is_not_found_not_empty(model, operator_model, rows, api):
     operator_model.call("find_tickets_by_title", text="printing")
-    model.add(_selected())
     result = _run("What happened to my printing ticket?")
+    assert not _interpreted(model)
     assert result["outcome"] == "not_found"
+
+
+@pytest.mark.parametrize("calls,text,numbers", [
+    # The logs of 17-18 Nov: the latest ticket by limit=1, then its status.
+    ([("list_tickets", {"order": "newest_first", "limit": 1}), ("get_ticket", {"ticket_number": "T-1"})],
+     "What is the status of my latest ticket?", ["T-1"]),
+    ([("list_tickets", {"order": "oldest_first", "limit": 1})], "وش اقدم تذكرة عندي؟", ["T-2"]),
+    ([("find_tickets_by_title", {"text": "Title T-3"})], "My ticket about Title T-3?", ["T-3"]),
+])
+def test_one_possible_ticket_is_selected_without_the_interpreter(model, operator_model, rows, api, calls, text,
+                                                                  numbers):
+    for name, args in calls:
+        operator_model.call(name, **args)
+    result = _run(text)
+    assert not _interpreted(model)
+    assert result["action"] == "lookup_status" and result["outcome"] == "found"
+    assert [t["ticket_number"] for t in result["tickets"]] == numbers
+
+
+@pytest.mark.parametrize("calls,text", [
+    ([("list_tickets", {})], "Show my tickets"),  # several tickets: the interpreter may still clarify
+    ([("list_tickets", {"order": "newest_first"}), ("get_ticket", {"ticket_number": "T-1"})], "My latest ticket?"),
+    ([("get_ticket", {"ticket_number": "T-1"})], "ايش حالتها"),  # the number came from the conversation
+])
+def test_several_possible_tickets_or_a_number_from_the_conversation_go_to_the_interpreter(
+        model, operator_model, rows, api, calls, text):
+    for name, args in calls:
+        operator_model.call(name, **args)
+    clarify = TicketEnquiryCompletion(action="clarify", reason="test", clarification_question="Which ticket?")
+    model.add(clarify, clarify)  # after get_ticket found a ticket, clarify is sent back once and kept the second time
+    result = _run(text)
+    assert _interpreted(model)
+    assert result["action"] == "clarify" and result["clarification_question"] == "Which ticket?"
 
 
 def test_clarify_keeps_the_question_for_respond(model, operator_model, rows, api):
