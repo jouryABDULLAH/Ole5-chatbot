@@ -2,6 +2,7 @@
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any
 
@@ -189,17 +190,48 @@ def retrieve(question: str, tenant_name: str) -> Retrieval:
     return retrieval
 
 
-def retrieve_direct(question: str, tenant_name: str) -> Retrieval:
-    """Run one raw RAGent2 ranking call without the agentic find loop.
+# The relations find() returns. A passage graded CONTEXT or IGNORE is dropped, as find() drops it.
+KEPT_RELATIONS = {"DIRECT", "INFERENTIAL"}
 
-    Raw search has no relevance threshold, so non-empty results are treated as
-    answer evidence only when the backend marks a passage DIRECT. Otherwise the
-    result is retained as partial context for the normal unresolved path.
+
+def _grade(question: str, passage: Any) -> str:
+    """RAGent2's own per-passage grading call, the one find() makes (ragent2.agent.grading.grade_chunk and _ask): the
+    same prompt, request text, schema and call settings, graded against the customer's message as written."""
+    from ragent2.agent.grading import grading_guidance
+    from ragent2.agent.schemas import ChunkEvaluation
+    from ragent2.llm.client import invoke_structured
+
+    settings = ragent().settings
+    request = f"QUESTION:\n{question}\n\nPASSAGE from {passage.document_name or 'unknown document'}:\n{passage.text}"
+    evaluation = invoke_structured(
+        ChunkEvaluation,
+        [{"role": "system", "content": grading_guidance()}, {"role": "user", "content": request}],
+        model=settings.answer_model,
+        settings=settings,
+        temperature=0.0,
+        max_tokens=settings.metadata_max_output_tokens,
+        timeout=settings.answer_timeout,
+        max_attempts=settings.find_model_attempts,
+        max_output_repairs=settings.find_model_output_repairs,
+    )
+    return evaluation.relation
+
+
+def retrieve_direct(question: str, tenant_name: str) -> Retrieval:
+    """One raw RAGent2 search() call, then each passage graded by RAGent2's own grading call, in parallel as find()
+    grades them (grading_max_concurrency at a time). No query rewriting and no further search rounds: the customer's
+    message as written is both the search query and the question the passages are graded against.
+
+    A DIRECT passage makes the result answerable; only INFERENTIAL passages make it partial; none, not in the
+    knowledge base. The Search node turns that into answered, partial or no answer as before.
     """
     started = time.perf_counter()
     try:
         with suppress_tracing():
             passages = tenant(tenant_name).search(question, use_reranker=False)
+            workers = min(ragent().settings.grading_max_concurrency, len(passages)) or 1
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                relations = list(pool.map(lambda passage: _grade(question, passage), passages))
     except Exception as exc:
         elapsed = int((time.perf_counter() - started) * 1000)
         log.exception("ERROR kb  tenant=%s direct retrieval failed after ms=%d", tenant_name, elapsed)
@@ -207,18 +239,20 @@ def retrieve_direct(question: str, tenant_name: str) -> Retrieval:
                          error=f"{type(exc).__name__}: {exc}")
 
     evidence: list[Evidence] = []
-    for passage in passages:
-        item = _to_evidence(passage)
-        # tenant.search() returns ranked passages without find()'s grading step.
-        # In direct mode these are candidates supplied to Respond; keep the
-        # mode explicit so evaluations can compare it with agentic grading.
-        if item.relation == "UNKNOWN":
-            item.relation = "DIRECT"
-        evidence.append(item)
+    for passage, relation in zip(passages, relations):
+        if relation in KEPT_RELATIONS:
+            item = _to_evidence(passage)
+            item.relation = relation
+            evidence.append(item)
+    # No DIRECT passage: the result stands as partial or not in the knowledge base. A find() fallback could go here
+    # later, at the cost of find()'s time on every miss:
+    #     if not any(e.relation == "DIRECT" for e in evidence):
+    #         return retrieve(question, tenant_name)
     elapsed = int((time.perf_counter() - started) * 1000)
     retrieval = Retrieval(query=question, verdict=_verdict(evidence), evidence=evidence,
                           queries_tried=[question], elapsed_ms=elapsed,
                           stop_reason="direct_search")
-    log.info("kb  tenant=%s mode=direct verdict=%s chunks=%d ms=%d", tenant_name,
-             retrieval.verdict.value, len(evidence), elapsed)
+    log.info("kb  tenant=%s mode=direct verdict=%s searched=%d direct=%d inferential=%d ms=%d", tenant_name,
+             retrieval.verdict.value, len(passages), relations.count("DIRECT"), relations.count("INFERENTIAL"),
+             elapsed)
     return retrieval
