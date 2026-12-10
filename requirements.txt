@@ -15,3 +15,4 @@ openinference-instrumentation
 openinference-instrumentation-langchain
 python-multipart
 markdown-it-py
+ragent2 @ https://t2development.pkgs.visualstudio.com/ResearchTeam_AIAgents/_packaging/AI/pypi/download/ragent2/0.2.0/ragent2-0.2.0-py3-none-any.whl
