@@ -10,7 +10,7 @@ from ole5_chat.agent.contracts import Grounding, SentenceVerdict
 from ole5_chat.support_core.state import TicketDraft
 from ole5_chat.agent.contracts import Language
 from ole5_chat.agent import graph
-from ole5_chat.agent.contracts import (OperatorCompletion, PendingCustomerResponse, RouterDecision,
+from ole5_chat.agent.contracts import (PendingCustomerResponse, RouterDecision,
                                       RouterDecisionWithoutPending, manager_schema)
 from ole5_chat.agent.nodes import respond, validate
 from ole5_chat.agent.state import initial_state
@@ -48,16 +48,13 @@ def test_username_remains_arabic_when_operator_advances(model, operator_model, n
     required = {"username": "ahmad123"}
     if next_field:
         required[next_field] = None
-    # A summary needs every classification field, as save_ticket_draft checks before it reports summary_ready.
+    # A summary needs every classification field, as the workflow checks before it reports summary_ready.
     draft = TicketDraft(product="OLE5", required=required, classified=True, queue="Ole5 Support", type="Bug",
                         subtype="Other", reason="Sign-in fails", priority="Medium", title="Cannot sign in",
                         summary="The customer cannot sign in.")
-    operator_model.call("save_ticket_draft", fields={"username": "ahmad123"}, issue_id="issue-1")
-    completion = (OperatorCompletion(action="request_detail", reason="Username saved", requested_detail=next_field)
-                  if next_field else OperatorCompletion(action="show_summary", reason="Username saved"))
+    operator_model.call("save_details", values={"username": "ahmad123"})
     # A bare value names no language; the reply keeps the conversation's.
     model.add(RouterDecision(intent="pending_response", next_target="ticket_operator", explicit_ticket_request=False, reason="Requested username"),
-              completion,
               Language(language="none"))
     with patch("ole5_chat.support_core.classify.classify", return_value={"ticket_draft": draft}),          patch.object(llm, "invoke", return_value=AIMessage(content="تم تسجيل اسم المستخدم.")) as writer:
         result = graph.build().invoke(state)

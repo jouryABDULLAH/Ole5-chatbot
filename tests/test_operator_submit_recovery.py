@@ -1,230 +1,422 @@
-"""Exercise submission recovery without writing tickets to a real service."""
-import json
+"""Workflow regressions: no live model or ticket service is used."""
+
+from copy import deepcopy
 from unittest.mock import Mock
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 
-from ole5_chat.agent.contracts import OperatorCompletion, PendingCustomerResponse
-from ole5_chat.agent.nodes.ticket_operator import _apply_completion, _completion_check, _completion_from_tools
-from ole5_chat.agent.prompts.ticket_operator import ticket_operator_tool_prompt
+from ole5_chat.agent import ticket_workflow as tools
+from ole5_chat.agent.contracts import PendingCustomerResponse
+from ole5_chat.agent.nodes.ticket_operator import ticket_operator_node
 from ole5_chat.agent.state import initial_state
-from ole5_chat.agent.tools import ticket_operator as tools
+from ole5_chat.agent.ticket_workflow import TicketWorkflow
+from ole5_chat.agent.tools.ticket_operator import build_ticket_operator_tools
+from ole5_chat.agent.turn_sheet import build_turn_sheet
 from ole5_chat.identity import Identity
 from ole5_chat.support_core.state import TicketDraft
 
 
 def ready_state():
-    state = initial_state(Identity(customer_id='test', email='ole5@example.com',
-        name='Test', organization='Test', product='OLE5', language='ar'))
-    state.update(input_event='message', active_issue={'id': 'issue-1', 'description': 'Translation question'},
-        pending_customer_response=PendingCustomerResponse(kind='summary', issue_id='issue-1'),
-        summary_shown=True, submission_requested=True, draft_version=1, summary_delivered_version=1,
-        ticket_draft=TicketDraft(product='Ole5', title='Translation', summary='Translation inquiry',
-            queue='Ole5 Support', type='Inquiry', subtype='General questions', reason='Feature question',
-            priority='Low', classified=True).model_dump())
+    state = initial_state(Identity(customer_id="test", email="ole5@example.com", name="Test",
+                                   organization="Test", product="OLE5", language="en"))
+    state.update(input_event="message", intent="pending_response",
+                 active_issue={"id": "issue-1", "description": "Translation question", "messages_from": 0},
+                 issues_registered=1,
+                 pending_customer_response=PendingCustomerResponse(kind="summary", issue_id="issue-1"),
+                 summary_shown=True, submission_requested=True, draft_version=1, summary_delivered_version=1,
+                 ticket_draft=TicketDraft(product="Ole5", title="Translation", summary="Translation inquiry",
+                    queue="Ole5 Support", type="Inquiry", subtype="General questions", reason="Feature question",
+                    priority="Low", classified=True).model_dump())
     return state
-
-
-@pytest.mark.parametrize("reported", ["offer", "already_submitted", "clarify", "workflow_failed"])
-def test_submission_receipt_wins_over_next_offer_or_old_ticket(monkeypatch, reported):
-    from ole5_chat.agent.turn_sheet import build_turn_sheet
-    state = ready_state()
-    state["pending_issues"] = [{"id": "issue-2", "description": "Slow archive search"}]
-    monkeypatch.setattr(tools.ticket_submit, "submit", lambda *args: ({"ticket_number": "TEST-1"}, []))
-    monkeypatch.setattr(tools.ticket_api, "ticket_client", lambda: object())
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    receipt = bound["submit_ticket"].invoke({"issue_id": "issue-1", "draft_version": 1})
-    report = json.dumps([{"name": "submit_ticket", "content": receipt}])
-    mistaken = OperatorCompletion(action=reported, reason="Next offer or old ticket")
-    assert _completion_check(state, report)(mistaken)
-    update = _apply_completion(state, mistaken, report)
-    sheet = build_turn_sheet({**state, **update}, "en")
-    assert sheet["stage"] == "submitted" and sheet["ticket_number"] == "TEST-1"
-    assert sheet["issue"] == "Translation question"
-    assert sheet["next_issue"] == "Slow archive search"
-    assert update["pending_customer_response"].issue_id == "issue-2"
-
-
-def test_cancelled_preparation_is_not_reported_as_an_older_submitted_ticket():
-    from ole5_chat.agent.turn_sheet import build_turn_sheet
-    state = ready_state()
-    state.update(active_issue={"id": "issue-2", "description": "Slow archive search"},
-                 pending_customer_response=PendingCustomerResponse(kind="offer", issue_id="issue-2"))
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    cancelled = bound["manage_issues"].invoke({"operation": "cancel_preparation", "issue_id": "issue-2"})
-    report = json.dumps([
-        {"name": "check_submitted_tickets", "content": json.dumps({"success": True, "tickets": [
-            {"ticket_number": "OLD-1", "title": "Mobile attachment issue"}]})},
-        {"name": "manage_issues", "content": cancelled},
-    ])
-    mistaken = OperatorCompletion(action="already_submitted", existing_ticket="OLD-1", reason="Old mobile issue")
-    assert _completion_check(state, report)(mistaken)
-    update = _apply_completion(state, mistaken, report)
-    sheet = build_turn_sheet({**state, **update}, "en")
-    assert sheet["stage"] == "preparation_stopped"
-    assert sheet["cancelled_issue"] == "Slow archive search"
-    assert not update["pending_customer_response"]
-    assert not update["ticket_operator_result"]["existing_ticket"]
-
-
-@pytest.mark.parametrize("mode", ["edit", "failed", "initial", "unchanged"])
-def test_confirmed_edits_reach_respond_only_after_existing_draft_is_saved(monkeypatch, mode):
-    from ole5_chat.agent.turn_sheet import build_turn_sheet
-    from ole5_chat.agent.prompts.respond import turn_note
-
-    state = ready_state()
-    state["ticket_draft"]["required"] = {"error text or screenshot": "unknown"}
-    before = TicketDraft(**state["ticket_draft"])
-    after = before.model_copy(update={"required": {"error text or screenshot": "ERORORO"}})
-    if mode == "initial":
-        state["ticket_draft"] = None
-    monkeypatch.setattr(tools.ticket_classifier, "classify", lambda _: (
-        {"note": "classification failed"} if mode == "failed" else {"ticket_draft": after}))
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    fields = {} if mode == "unchanged" else {"required": after.required}
-    payload = bound["save_ticket_draft"].invoke({"fields": fields, "issue_id": "issue-1"})
-    saved = json.loads(payload)
-    expected = ([{"field": "required.error text or screenshot", "before": "unknown", "after": "ERORORO"}]
-                if mode == "edit" else [])
-    assert saved.get("confirmed_changes", []) == expected
-    completion = _completion_from_tools(state, json.dumps([{"name": "save_ticket_draft", "content": payload}]))
-    update = _apply_completion(state, completion, json.dumps([{"name": "save_ticket_draft", "content": payload}]))
-    sheet = build_turn_sheet({**state, **update}, "ar")
-    assert sheet["confirmed_changes"] == expected
-    assert ("Confirmed draft changes this turn:" in turn_note(sheet)) == bool(expected)
-
-
-def test_saved_changes_exclude_other_issues_failures_and_reverted_edits():
-    from ole5_chat.agent.nodes.ticket_operator import _saved_changes
-
-    def save(before, after, issue="issue-1", success=True):
-        return {"name": "save_ticket_draft", "result": {
-            "success": success, "issue_id": issue,
-            "confirmed_changes": [{"field": "title", "before": before, "after": after}],
-        }}
-    assert _saved_changes([save("A", "B"), save("B", "C", success=False),
-                           save("X", "Y", issue="issue-2")], "issue-1") == [
-        {"field": "title", "before": "A", "after": "B"}]
-    assert _saved_changes([save("A", "B"), save("B", "A")], "issue-1") == []
-    detail = save(None, "Inbox")
-    detail["result"]["confirmed_changes"][0]["field"] = "required.page"
-    skip = {"name": "skip_detail", "result": {"success": True, "issue_id": "issue-1", "item": "page"}}
-    assert _saved_changes([detail, skip], "issue-1") == []
-
-
-def test_wrong_version_empty_save_and_successful_retry(monkeypatch):
-    state = ready_state()
-    classifier = Mock(side_effect=AssertionError('An empty save must not reclassify'))
-    submit = Mock(return_value=({'ticket_number': 'TEST-1'}, []))
-    monkeypatch.setattr(tools.ticket_classifier, 'classify', classifier)
-    monkeypatch.setattr(tools.ticket_submit, 'submit', submit)
-    monkeypatch.setattr(tools.ticket_api, 'ticket_client', lambda: object())
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    failed = bound['submit_ticket'].invoke({'issue_id': 'issue-1', 'draft_version': 0})
-    assert json.loads(failed)['draft_version'] == 1
-    submit.assert_not_called()
-    saved = json.loads(bound['save_ticket_draft'].invoke({'fields': {}, 'issue_id': 'issue-1'}))
-    assert saved['unchanged'] and state['summary_shown']
-    assert state['draft_version'] == state['summary_delivered_version'] == 1
-    success = bound['submit_ticket'].invoke({'issue_id': 'issue-1', 'draft_version': 1})
-    assert json.loads(success)['success']
-    submit.assert_called_once()
-    report = json.dumps([{'name': 'submit_ticket', 'content': failed},
-                         {'name': 'submit_ticket', 'content': success}])
-    result = _apply_completion(state, OperatorCompletion(action='submitted', reason='Created'), report)
-    assert result['ticket_result']['submission_succeeded']
-    assert result['pending_customer_response'] is None
-    assert not result['summary_shown']
-    assert not json.loads(bound['submit_ticket'].invoke({'issue_id': 'issue-1', 'draft_version': 1}))['success']
-    submit.assert_called_once()
-
-
-def test_submitted_ticket_record_keeps_content_and_clears_attachments(monkeypatch):
-    state = ready_state()
-    state['attachments'] = [{'id': 'a1', 'file_name': 'screen.png', 'size': 10}]
-    monkeypatch.setattr(tools.ticket_submit, 'submit', Mock(return_value=(
-        {'ticket_id': 'id-1', 'ticket_number': 'TEST-1', 'created_at': '2026-11-03'}, [])))
-    monkeypatch.setattr(tools.ticket_api, 'ticket_client', lambda: object())
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    success = bound['submit_ticket'].invoke({'issue_id': 'issue-1', 'draft_version': 1})
-    result = _apply_completion(state, OperatorCompletion(action='submitted', reason='Created'),
-        json.dumps([{'name': 'submit_ticket', 'content': success}]))
-    record = result['created_tickets'][-1]
-    assert record['ticket_number'] == 'TEST-1'
-    assert (record['title'], record['summary'], record['queue'], record['type'], record['subtype'],
-            record['priority']) == ('Translation', 'Translation inquiry', 'Ole5 Support', 'Inquiry',
-                                    'General questions', 'Low')
-    assert record['attachments'] == ['screen.png']
-    assert result['attachments'] == []
 
 
 def detail_state():
     state = ready_state()
-    state.update(pending_customer_response=PendingCustomerResponse(kind='detail', issue_id='issue-1', item='page'),
-                 summary_shown=False, submission_requested=False, summary_delivered_version=None,
-                 ticket_draft=TicketDraft(**{**state['ticket_draft'], 'required': {'page': None, 'browser': 'Chrome'},
-                                             'missing': ['page']}).model_dump())
+    state["ticket_draft"]["required"] = {"page": None, "error text or screenshot": "old error"}
+    state["ticket_draft"]["missing"] = ["page"]
+    state["pending_customer_response"] = PendingCustomerResponse(kind="detail", issue_id="issue-1", item="page")
+    state.update(summary_shown=False, submission_requested=False, summary_delivered_version=None)
     return state
 
 
-@pytest.mark.parametrize('earlier_ticket', [True, False])
-def test_send_request_with_nothing_waiting_is_not_reported_as_a_failed_submission(earlier_ticket):
-    from ole5_chat.agent import ticket_action_guard
-    from ole5_chat.agent.turn_sheet import build_turn_sheet
+def classifier(monkeypatch, required=None):
+    def classify(state):
+        draft = state["ticket_draft"]
+        return {"ticket_draft": draft.model_copy(update={"classified": True,
+            "required": dict(draft.required) if required is None else required,
+            "queue": "Ole5 Support", "type": "Inquiry", "subtype": "General questions",
+            "reason": "Request", "priority": "Low", "title": "Request", "summary": "Customer request"})}
+    mock = Mock(side_effect=classify)
+    monkeypatch.setattr(tools.ticket_classifier, "classify", mock)
+    return mock
+
+
+def submit_api(monkeypatch, error=None):
+    api = Mock(side_effect=error, return_value=({"ticket_number": "TEST-1"}, []))
+    monkeypatch.setattr(tools.ticket_submit, "submit", api)
+    monkeypatch.setattr(tools.ticket_api, "ticket_client", lambda: object())
+    return api
+
+
+def test_six_fixed_tools_have_no_urgency_or_version_arguments():
+    bound = {t.name: t for t in build_ticket_operator_tools(TicketWorkflow(ready_state()))}
+    assert set(bound) == {"register_request", "save_details", "cancel_preparation", "confirm_submission",
+                          "match_existing_request", "request_clarification"}
+    assert set(bound["register_request"].args) == {"description"}
+    assert bound["confirm_submission"].args == {}
+
+
+@pytest.mark.parametrize("urgent", [True, False])
+def test_router_urgency_is_stored_on_new_issue_only(urgent):
     state = ready_state()
-    # The ticket was already submitted (or none was ever prepared): no summary waits for confirmation.
-    state.update(summary_shown=False, submission_requested=False, pending_customer_response=None,
-                 created_tickets=[{'ticket_number': 'T-1'}] if earlier_ticket else [])
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    refused = bound['submit_ticket'].invoke({'issue_id': 'issue-1', 'draft_version': 1})
-    assert json.loads(refused)['nothing_to_submit']
-    report = json.dumps([{'type': 'tool', 'name': 'submit_ticket', 'content': refused}])
-    update = _apply_completion(state, OperatorCompletion(action='submission_failed', reason='nothing waiting'), report)
-    assert update['ticket_result'] == {'nothing_to_submit': True}
-    state.update(update)
-    sheet = build_turn_sheet(state, 'ar')
-    assert sheet['stage'] == 'other' and 'nothing was submitted' in sheet['operator']
-    reply = ticket_action_guard.fallback(state)
-    assert ('التذكرة مرفوعة من قبل، ورقمها T-1' in reply) if earlier_ticket else ('ما عندي تذكرة جاهزة للإرسال' in reply)
-    assert 'التذكرة ما انرفعت' not in reply
+    state["urgent_request"] = urgent
+    workflow = TicketWorkflow(state)
+    workflow.lookup()
+    result = workflow.register_request("New issue")
+    assert result.success and result.facts["queued"]
+    assert workflow.state["pending_issues"][0]["urgent"] is urgent
+    assert not workflow.state["active_issue"].get("urgent")
+    assert workflow.state["pending_customer_response"] == state["pending_customer_response"]
+    assert workflow.outcome["action"] == "queued"
 
 
-@pytest.mark.parametrize('description,expected', [
-    ('Login using facial or fingerprint biometrics', 'ودك أرفع لك تذكرة دعم لهالطلب؟'),
-    ('تسجيل الدخول بالبصمة', 'ودك أرفع لك تذكرة دعم بخصوص «تسجيل الدخول بالبصمة»؟'),
-])
-def test_fallback_never_quotes_a_request_name_in_the_other_language(description, expected):
-    from ole5_chat.agent import ticket_action_guard
+def test_two_registrations_offer_first_and_queue_second():
     state = ready_state()
-    state.update(language='ar', search_outcome='no_answer', ticket_draft=None,
-                 active_issue={'id': 'issue-1', 'description': description},
-                 pending_customer_response=PendingCustomerResponse(kind='offer', issue_id='issue-1'))
-    assert ticket_action_guard.fallback(state) == f'ما لقيت جواب لسؤالك. {expected}'
+    state.update(active_issue=None, pending_customer_response=None, ticket_draft=None)
+    workflow = TicketWorkflow(state)
+    workflow.lookup()
+    workflow.register_request("First")
+    workflow.register_request("Second")
+    assert workflow.outcome["action"] == "offer"
+    assert workflow.outcome["issue"] == "First"
+    assert workflow.outcome["queued_issue"] == "Second"
 
 
-def test_skip_detail_settles_the_item_and_readies_the_summary():
+def test_failed_lookup_does_not_prevent_registration(monkeypatch):
+    monkeypatch.setattr(tools, "customer_tickets", Mock(side_effect=RuntimeError("offline")))
+    workflow = TicketWorkflow(ready_state())
+    assert not workflow.lookup()["success"]
+    assert not workflow.match_existing_request("submitted_ticket", "T-1").success
+    assert workflow.register_request("Different issue").success
+
+
+def test_submitted_match_uses_only_lookup_candidates(monkeypatch):
+    monkeypatch.setattr(tools, "customer_tickets", lambda _: [{"ticket_number": "OLD-1", "title": "Translation", "summary": "Question"}])
+    workflow = TicketWorkflow(ready_state())
+    workflow.lookup()
+    assert workflow.match_existing_request("submitted_ticket", "OLD-1").success
+    assert workflow.outcome["existing_ticket"] == "OLD-1"
+    assert workflow.outcome["existing_ticket_title"] == "Translation"
+    assert not workflow.state["pending_issues"]
+
+
+@pytest.mark.parametrize("target_type", ["active_issue", "queued_issue", "submitted_ticket"])
+def test_invalid_match_is_a_failure(target_type):
+    workflow = TicketWorkflow(ready_state())
+    workflow.lookup()
+    assert not workflow.match_existing_request(target_type, "invented").success
+    assert workflow.finish()["ticket_operator_result"]["action"] == "workflow_failed"
+
+
+def test_queued_explicit_request_cannot_edit_active_draft(monkeypatch):
+    classify = classifier(monkeypatch)
+    state = ready_state()
+    state.update(intent="needs_ticket", explicit_ticket_request=True)
+    workflow = TicketWorkflow(state)
+    workflow.lookup()
+    workflow.register_request("A different issue")
+    assert not workflow.save_details({}, {}).success
+    assert classify.call_count == 0
+    assert workflow.state["ticket_draft"] == state["ticket_draft"]
+
+
+@pytest.mark.parametrize("authorized", [True, False])
+def test_preparation_requires_consent(monkeypatch, authorized):
+    classifier(monkeypatch, {})
+    state = ready_state()
+    state.update(ticket_draft=None, intent="pending_response" if authorized else "question",
+                 pending_customer_response=PendingCustomerResponse(kind="offer", issue_id="issue-1"))
+    workflow = TicketWorkflow(state)
+    assert workflow.save_details({}, {}).success is authorized
+    assert bool(workflow.state["ticket_draft"]) is authorized
+
+
+def test_missing_explicit_preparation_preserves_registered_offer_and_records_failure():
+    state = ready_state()
+    state.update(active_issue=None, ticket_draft=None, pending_customer_response=None,
+                 explicit_ticket_request=True, intent="needs_ticket")
+    workflow = TicketWorkflow(state)
+    workflow.lookup()
+    workflow.register_request("Explicit request")
+    assert workflow.finish()["ticket_operator_result"]["action"] == "offer"
+    assert not workflow.results[-1].success
+    assert "not prepared" in workflow.results[-1].error
+    assert workflow.state["pending_customer_response"].kind == "offer"
+
+
+@pytest.mark.parametrize("action", ["offer", "show_summary", "clarify", "already_submitted"])
+def test_rejected_call_preserves_reached_outcome_and_respond_facts(monkeypatch, action):
+    monkeypatch.setattr(tools, "customer_tickets", lambda _: [
+        {"ticket_number": "OLD-1", "title": "Translation", "summary": "Question"}])
+    state = ready_state()
+    if action == "offer":
+        state.update(active_issue=None, ticket_draft=None, pending_customer_response=None,
+                     intent="needs_ticket", explicit_ticket_request=False)
+    workflow = TicketWorkflow(state)
+    workflow.lookup()
+    if action == "offer":
+        assert workflow.register_request("New request").success
+    elif action == "show_summary":
+        classifier(monkeypatch)  # since 2026-11-24 an empty save re-reads the conversation once per turn
+        assert workflow.save_details({}, {}).success
+    elif action == "clarify":
+        assert workflow.request_clarification("Which request do you mean?").success
+    else:
+        assert workflow.match_existing_request("submitted_ticket", "OLD-1").success
+
+    before = deepcopy(workflow.outcome)
+    pending = deepcopy(workflow.state["pending_customer_response"])
+    sheet = build_turn_sheet({**workflow.state, **workflow.finish()}, "en")
+    rejected = (workflow.save_details({}, {}) if action == "offer"
+                else workflow.match_existing_request("active_issue", "invented"))
+
+    assert not rejected.success and rejected.error
+    assert workflow.results[-1] == rejected
+    assert workflow.finish()["ticket_operator_result"] == before
+    assert workflow.state["pending_customer_response"] == pending
+    assert build_turn_sheet({**workflow.state, **workflow.finish()}, "en") == sheet
+
+
+@pytest.mark.parametrize("lost_error", [None, "invented error"])
+def test_page_edit_preserves_saved_error_and_supplied_value(monkeypatch, lost_error):
+    classify = classifier(monkeypatch, {"page": "invented page", "error text or screenshot": lost_error})
+    workflow = TicketWorkflow(detail_state())
+    assert workflow.save_details({"page": "Archive"}, {}).success
+    required = workflow.state["ticket_draft"]["required"]
+    assert required == {"page": "Archive", "error text or screenshot": "old error"}
+    assert classify.call_args.args[0]["ticket_draft"].required["page"] == "Archive"
+    sheet = build_turn_sheet({**workflow.state, **workflow.finish()}, "en")
+    assert any(c["field"] == "required.page" and c["after"] == "Archive" for c in sheet["confirmed_changes"])
+
+
+@pytest.mark.parametrize("value", ["new error", None])
+def test_explicit_edit_or_clear_is_not_replaced_by_classifier(monkeypatch, value):
+    classifier(monkeypatch, {"page": None, "error text or screenshot": "old error"})
+    workflow = TicketWorkflow(detail_state())
+    assert workflow.save_details({"error text or screenshot": value}, {}).success
+    assert workflow.state["ticket_draft"]["required"]["error text or screenshot"] == value
+
+
+@pytest.mark.parametrize("reason", ["unknown", "declined"])
+def test_skip_settles_detail_without_reclassification(monkeypatch, reason):
+    classify = classifier(monkeypatch)
+    workflow = TicketWorkflow(detail_state())
+    assert workflow.save_details({}, {"page": reason}).success
+    assert classify.call_count == 0
+    assert workflow.state["pending_customer_response"].kind == "summary"
+    assert workflow.outcome["skipped"] == [{"item": "page", "value": reason}]
+    assert not any(c["field"] == "required.page" for c in workflow.outcome["confirmed_changes"])
+
+
+def test_values_and_skips_are_applied_together(monkeypatch):
+    classifier(monkeypatch)
+    workflow = TicketWorkflow(detail_state())
+    assert workflow.save_details({"page": "Archive"}, {"error text or screenshot": "unknown"}).success
+    assert workflow.state["ticket_draft"]["required"] == {"page": "Archive", "error text or screenshot": "unknown"}
+    assert workflow.state["draft_version"] == 2
+
+
+@pytest.mark.parametrize("values,unavailable", [({"page": "Archive"}, {"page": "unknown"}),
+                                               ({"invented": "value"}, {}), ({}, {"page": "invalid"})])
+def test_invalid_edits_do_not_mutate_draft(monkeypatch, values, unavailable):
+    classify = classifier(monkeypatch)
     state = detail_state()
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    result = json.loads(bound['skip_detail'].invoke({'item': 'page', 'value': 'unknown'}))
-    assert result['success'] and result['summary_ready'] and result['missing_customer_details'] == []
-    assert state['ticket_draft']['required']['page'] == 'unknown'
-    assert not json.loads(bound['skip_detail'].invoke({'item': 'colour', 'value': 'unknown'}))['success']
+    workflow = TicketWorkflow(state)
+    assert not workflow.save_details(values, unavailable).success
+    assert workflow.state["ticket_draft"] == state["ticket_draft"]
+    assert classify.call_count == 0
 
 
-@pytest.mark.parametrize('urgent', [True, False])
-def test_urgent_issue_summary_is_ready_without_customer_details(monkeypatch, urgent):
+def test_failed_classification_preserves_draft_and_pending(monkeypatch):
+    monkeypatch.setattr(tools.ticket_classifier, "classify", lambda _: {"note": "failed"})
     state = detail_state()
-    # Both details are genuinely unanswered; reclassification must not erase a saved browser.
-    state['ticket_draft']['required']['browser'] = None
-    state['active_issue'] = {**state['active_issue'], 'urgent': urgent}
-    reclassified = TicketDraft(**{**state['ticket_draft'], 'required': {'page': None, 'browser': None},
-                                  'missing': ['page', 'browser'], 'classified': True})
-    monkeypatch.setattr(tools.ticket_classifier, 'classify', lambda _: {'ticket_draft': reclassified})
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    result = json.loads(bound['save_ticket_draft'].invoke({'fields': {'summary': 'Nobody can sign in'},
-                                                           'issue_id': 'issue-1'}))
-    assert result['summary_ready'] is urgent
-    assert result['missing_customer_details'] == ['page', 'browser']  # still reported, only not asked
+    workflow = TicketWorkflow(state)
+    assert not workflow.save_details({"page": "Archive"}, {}).success
+    assert workflow.state["ticket_draft"] == state["ticket_draft"]
+    assert workflow.state["pending_customer_response"] == state["pending_customer_response"]
+    assert workflow.outcome["action"] == "workflow_failed"
+    assert workflow.outcome["confirmed_changes"] == []
+
+
+def test_unchanged_save_preserves_delivered_version(monkeypatch):
+    classify = classifier(monkeypatch)
+    state = ready_state()
+    # Since 2026-11-24 an empty save re-reads the conversation, so the unchanged save repeats a saved value.
+    state["ticket_draft"]["required"] = {"page": "Inbox"}
+    workflow = TicketWorkflow(state)
+    assert workflow.save_details({"page": "Inbox"}, {}).facts["unchanged"]
+    assert workflow.state["summary_delivered_version"] == 1
+    assert workflow.state["draft_version"] == 1
+    assert classify.call_count == 0
+
+
+@pytest.mark.parametrize("urgent", [True, False])
+def test_urgent_readiness_comes_from_registered_issue(monkeypatch, urgent):
+    classifier(monkeypatch, {"phone os": None})
+    state = ready_state()
+    state["active_issue"]["urgent"] = urgent
+    workflow = TicketWorkflow(state)
+    assert workflow.save_details({}, {}, {"summary": "Changed request"}).success
+    assert workflow.outcome["action"] == ("show_summary" if urgent else "request_detail")
+    assert workflow.state["ticket_draft"]["urgent"] is urgent
+
+
+def test_classifier_cannot_collect_unsupplied_details_from_other_issues(monkeypatch):
+    classify = classifier(monkeypatch, {"phone os": None})
+    reads = classify.side_effect
+    # The classifier extracts only what its input messages contain.
+    classify.side_effect = lambda s: {"ticket_draft": reads(s)["ticket_draft"].model_copy(update={"required": {
+        "phone os": "OLD iOS" if "OLD iOS" in str(s["messages"]) else None}})}
+    state = ready_state()
+    state["messages"] = [HumanMessage(content="Old request uses OLD iOS"), HumanMessage(content="New request")]
+    # Since 2026-11-24 the classifier reads this issue's messages, which start at messages_from.
+    state["active_issue"]["messages_from"] = 1
+    workflow = TicketWorkflow(state)
+    assert workflow.save_details({}, {}, {"summary": "New request"}).success
+    assert workflow.state["ticket_draft"]["required"] == {"phone os": None}
+    assert "OLD iOS" not in str(classify.call_args.args[0]["messages"])
+
+
+def test_reverted_edits_do_not_reach_respond(monkeypatch):
+    classifier(monkeypatch)
+    state = detail_state()
+    state["ticket_draft"]["required"]["page"] = "Archive"
+    workflow = TicketWorkflow(state)
+    workflow.save_details({"page": "Inbox"}, {})
+    workflow.save_details({"page": "Archive"}, {})
+    assert not any(c["field"] == "required.page" for c in workflow.outcome["confirmed_changes"])
+
+
+def test_detail_update_and_queued_request_preserve_both_facts(monkeypatch):
+    classifier(monkeypatch)
+    workflow = TicketWorkflow(detail_state())
+    workflow.lookup()
+    workflow.save_details({"page": "Archive"}, {})
+    workflow.register_request("Search is slow")
+    sheet = build_turn_sheet({**workflow.state, **workflow.finish()}, "en")
+    assert sheet["stage"] == "summary_shown"
+    assert sheet["queued_issue"] == "Search is slow"
+    assert sheet["confirmed_changes"]
+
+
+def test_cancel_keeps_stopped_issue_and_offers_next():
+    state = ready_state()
+    state["pending_issues"] = [{"id": "issue-2", "description": "Search is slow"}]
+    workflow = TicketWorkflow(state)
+    assert workflow.cancel_preparation().success
+    sheet = build_turn_sheet({**workflow.state, **workflow.finish()}, "en")
+    assert sheet["stage"] == "offer"
+    assert sheet["cancelled_issue"] == "Translation question"
+    assert "Search is slow" in sheet["transition"]
+    assert not workflow.closed
+
+
+def test_cancel_without_active_issue_fails():
+    state = ready_state()
+    state["active_issue"] = None
+    assert not TicketWorkflow(state).cancel_preparation().success
+
+
+def test_submission_receipt_and_next_offer_both_reach_respond(monkeypatch):
+    api = submit_api(monkeypatch)
+    state = ready_state()
+    state["pending_issues"] = [{"id": "issue-2", "description": "Search is slow"}]
+    state["attachments"] = [{"file_name": "example.png"}]
+    workflow = TicketWorkflow(state)
+    assert workflow.confirm_submission().success
+    assert not workflow.confirm_submission().success
+    sheet = build_turn_sheet({**workflow.state, **workflow.finish()}, "en")
+    assert sheet["stage"] == "submitted"
+    assert sheet["ticket_number"] == "TEST-1"
+    assert sheet["issue"] == "Translation question"
+    assert sheet["next_issue"] == "Search is slow"
+    assert workflow.state["created_tickets"][0]["attachments"] == ["example.png"]
+    assert workflow.state["attachments"] == []
+    assert api.call_count == 1
+    assert state["created_tickets"] == []  # caller state stays isolated
+
+
+@pytest.mark.parametrize("version,delivered", [(2, 1), (1, None)])
+def test_stale_or_undelivered_summary_never_calls_api(monkeypatch, version, delivered):
+    api = submit_api(monkeypatch)
+    state = ready_state()
+    state.update(draft_version=version, summary_delivered_version=delivered)
+    workflow = TicketWorkflow(state)
+    assert not workflow.confirm_submission().success
+    assert api.call_count == 0
+    assert workflow.state["pending_customer_response"].kind == "summary"
+
+
+def test_edit_then_submit_in_same_turn_is_rejected(monkeypatch):
+    classifier(monkeypatch)
+    api = submit_api(monkeypatch)
+    workflow = TicketWorkflow(ready_state())
+    assert workflow.save_details({}, {}, {"summary": "Changed request"}).success
+    assert not workflow.confirm_submission().success
+    assert api.call_count == 0
+    assert workflow.state["summary_delivered_version"] is None
+
+
+def test_api_failure_preserves_summary_and_does_not_retry(monkeypatch):
+    api = submit_api(monkeypatch, RuntimeError("connection lost"))
+    workflow = TicketWorkflow(ready_state())
+    assert not workflow.confirm_submission().success
+    assert not workflow.confirm_submission().success
+    assert workflow.outcome["action"] == "submission_failed"
+    assert workflow.state["summary_delivered_version"] == 1
+    assert api.call_count == 1
+
+
+def test_clarification_is_a_tool_outcome_and_preserves_pending():
+    state = ready_state()
+    workflow = TicketWorkflow(state)
+    assert workflow.request_clarification("Do you mean this ticket or another request?").success
+    sheet = build_turn_sheet({**state, **workflow.finish()}, "en")
+    assert sheet["stage"] == "clarify"
+    assert sheet["clarification_question"] == "Do you mean this ticket or another request?"
+    assert workflow.state["pending_customer_response"] == state["pending_customer_response"]
+
+
+def test_empty_clarification_is_rejected():
+    assert not TicketWorkflow(ready_state()).request_clarification(" ").success
+
+
+def test_tool_model_failure_after_save_keeps_successful_facts(monkeypatch, operator_model):
+    classifier(monkeypatch)
+    operator_model.call("save_details", values={"page": "Archive"})
+    operator_model.fail(RuntimeError("model disconnected"))
+    result = ticket_operator_node(detail_state())
+    assert result["ticket_operator_result"]["action"] == "show_summary"
+    assert result["ticket_draft"]["required"]["page"] == "Archive"
+
+
+def test_no_tool_call_is_failure_not_model_invented_success(operator_model):
+    result = ticket_operator_node(ready_state())
+    assert result["ticket_operator_result"]["action"] == "workflow_failed"
+    assert result["pending_customer_response"].kind == "summary"
+
+
+def test_explicit_request_uses_registration_then_save_without_interpreter(monkeypatch, operator_model, model):
+    classifier(monkeypatch, {})
+    state = ready_state()
+    state.update(active_issue=None, ticket_draft=None, pending_customer_response=None,
+                 intent="needs_ticket", explicit_ticket_request=True)
+    operator_model.call("register_request", description="New request")
+    operator_model.call("save_details")
+    result = ticket_operator_node(state)
+    assert result["ticket_operator_result"]["action"] == "show_summary"
+    assert model.calls == []
 
 
 # Requirement changed 2026-11-17: Bug asks no details; Mobile App Issue asks only the phone's operating system.
@@ -263,618 +455,322 @@ def test_null_customer_wording_for_an_unanswered_detail_is_dropped_not_refused(m
     assert result['ticket_draft'].required_customer == {'error text or screenshot': 'Access denied'}
 
 
-def test_reclassifying_keeps_a_skipped_detail(monkeypatch):
-    state = detail_state()
-    state['ticket_draft']['required']['page'] = 'declined'
-    reclassified = TicketDraft(**{**state['ticket_draft'], 'required': {'page': None, 'browser': 'Chrome'},
-                                  'missing': ['page'], 'classified': True})
-    monkeypatch.setattr(tools.ticket_classifier, 'classify', lambda _: {'ticket_draft': reclassified})
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    result = json.loads(bound['save_ticket_draft'].invoke({'fields': {'summary': 'Changed'}, 'issue_id': 'issue-1'}))
-    assert result['missing_customer_details'] == [] and result['summary_ready']
-    assert state['ticket_draft']['required']['page'] == 'declined'
-
-
-@pytest.mark.parametrize('nested', [False, True])
-@pytest.mark.parametrize('lost_error', [None, 'different invented error'])
-def test_page_edit_preserves_saved_error_and_merges_classifier_input(monkeypatch, nested, lost_error):
+@pytest.mark.parametrize("action,delivered", [("show_summary", True), ("workflow_failed", False), ("clarify", False)])
+def test_finalize_records_delivery_only_for_a_summary_response(action, delivered):
+    from ole5_chat.agent.nodes.finalize import finalize_node
     state = ready_state()
-    state['ticket_draft']['required'] = {'page': 'Wall page', 'error text or screenshot': 'ERROR_load'}
-    seen = []
-
-    def classify(value):
-        draft = value['ticket_draft']
-        seen.append(draft)
-        return {'ticket_draft': draft.model_copy(update={
-            'required': {'page': 'Inbox page', 'error text or screenshot': lost_error}})}
-
-    monkeypatch.setattr(tools.ticket_classifier, 'classify', classify)
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    edits = {'page': 'صفحة الوارد'}
-    saved = json.loads(bound['save_ticket_draft'].invoke({'fields': {'required': edits} if nested else edits}))
-    assert seen[0].required == {'page': 'صفحة الوارد', 'error text or screenshot': 'ERROR_load'}
-    assert saved['draft']['required'] == {'page': 'Inbox page', 'error text or screenshot': 'ERROR_load'}
-    assert saved['summary_ready'] and saved['missing_customer_details'] == []
-    assert saved['confirmed_changes'] == [{'field': 'required.page', 'before': 'Wall page', 'after': 'صفحة الوارد'}]
+    state.update(draft_version=2, summary_delivered_version=None,
+                 ticket_operator_result={"action": action}, reply="Reply", validation_outcome="pass")
+    result = finalize_node(state)
+    assert (result.get("summary_delivered_version") == 2) is delivered
 
 
-@pytest.mark.parametrize('new_value', ['ERROR_new', None])
-def test_explicit_error_edit_or_clear_is_not_restored_from_old_draft(monkeypatch, new_value):
+def test_router_urgency_survives_worker_return_and_is_cleared_after_reply(model):
+    from ole5_chat.agent.contracts import RouterDecisionWithoutPending
+    from ole5_chat.agent.nodes.router import router_node
+    from ole5_chat.agent.nodes.finalize import finalize_node
     state = ready_state()
-    state['ticket_draft']['required'] = {'page': 'Inbox', 'error text or screenshot': 'ERROR_old'}
-    def classify(value):
-        return {'ticket_draft': value['ticket_draft'].model_copy(update={
-            'required': {'page': None, 'error text or screenshot': None}})}
-    monkeypatch.setattr(tools.ticket_classifier, 'classify', classify)
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    saved = json.loads(bound['save_ticket_draft'].invoke({'fields': {
-        'required': {'error text or screenshot': new_value}}}))
-    assert saved['draft']['required'] == {'page': 'Inbox', 'error text or screenshot': new_value}
-    assert saved['missing_customer_details'] == ([] if new_value else ['error text or screenshot'])
+    state.update(pending_customer_response=None, active_issue=None)
+    model.add(RouterDecisionWithoutPending(intent="needs_ticket", next_target="ticket_operator",
+              explicit_ticket_request=False, urgent_request=True, reason="Configured emergency"))
+    state.update(router_node(state))
+    assert state["urgent_request"]
+    state["last_worker"] = "ticket_operator"
+    state.update(router_node(state))
+    assert state["urgent_request"]
+    assert finalize_node(state)["urgent_request"] is False
 
 
-def test_type_change_does_not_restore_details_no_longer_required(monkeypatch):
+def test_successful_submit_ends_loop_before_any_later_operation(monkeypatch, operator_model):
+    submit_api(monkeypatch)
+    operator_model.call("confirm_submission")
+    operator_model.call("cancel_preparation")
+    result = ticket_operator_node(ready_state())
+    assert result["ticket_operator_result"]["action"] == "submitted"
+    assert len(operator_model.replies) == 1
+
+
+def test_empty_save_then_extract_details_from_issue_context(monkeypatch, operator_model):
+    classifier(monkeypatch, {"phone os": None})
     state = ready_state()
-    state['ticket_draft']['required'] = {'page': 'Inbox', 'error text or screenshot': 'ERROR_old'}
-    monkeypatch.setattr(tools.ticket_classifier, 'classify', lambda value: {
-        'ticket_draft': value['ticket_draft'].model_copy(update={'required': {'username': None}})})
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    saved = json.loads(bound['save_ticket_draft'].invoke({'fields': {'summary': 'Password issue'}}))
-    assert saved['draft']['required'] == {'username': None}
-    assert saved['missing_customer_details'] == ['username']
-
-
-@pytest.mark.parametrize('ready', [True, False])
-def test_offer_cannot_replace_the_next_step_from_a_successful_draft_save(ready):
-    state = ready_state()
-    state['summary_shown'] = False  # saving a revision hides the old summary until it is presented again
-    state['ticket_draft']['required'] = {'page': 'Inbox' if ready else None}
-    state['ticket_draft']['missing'] = [] if ready else ['page']
-    report = json.dumps([{'name': 'save_ticket_draft', 'content': json.dumps({
-        'success': True, 'issue_id': 'issue-1', 'summary_ready': ready,
-        'classification_succeeded': True, 'missing_customer_details': [] if ready else ['page'],
-    })}])
-    mistaken = OperatorCompletion(action='offer', reason='Ask whether to send', issue_id='issue-1')
-    assert _completion_check(state, report)(mistaken)
-    update = _apply_completion(state, mistaken, report)
-    assert update['ticket_operator_result']['action'] == ('show_summary' if ready else 'request_detail')
-    assert update['pending_customer_response'].kind == ('summary' if ready else 'detail')
-    assert update['ticket_draft'] == state['ticket_draft']
-    if ready:
-        assert update['summary_shown']
-
-
-def test_cancel_ends_the_issue_activates_the_next_and_is_not_offered_again():
-    state = detail_state()
-    state['pending_issues'] = [{'id': 'issue-2', 'description': 'Archive button', 'source': 'no_answer'}]
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    cancelled = bound['manage_issues'].invoke({'operation': 'cancel_preparation', 'issue_id': 'issue-1'})
-    assert state['active_issue']['id'] == 'issue-2' and state['pending_issues'] == []
-    report = json.dumps([{'name': 'manage_issues', 'content': cancelled}])
-    result = _apply_completion(state, OperatorCompletion(action='offer', reason='Offer again', issue_id='issue-1'),
-                               report)
-    assert result['ticket_operator_result']['action'] == 'cancelled'
-    assert result['ticket_operator_result']['issue'] == 'Translation question'
-    assert result['pending_customer_response'] is None
-
-
-def test_completion_check_names_only_real_details_and_offers_the_next_issue():
-    from ole5_chat.agent.nodes.ticket_operator import _completion_check
-    state = detail_state()
-    check = _completion_check(state, "[]")
-    assert check(OperatorCompletion(action='request_detail', reason='r', requested_detail='page')) is None
-    assert 'not a missing item' in check(OperatorCompletion(action='request_detail', reason='r',
-                                                            requested_detail='user role'))
-    state['ticket_draft'] = None
-    assert 'no draft exists' in _completion_check(state, "[]")(
-        OperatorCompletion(action='request_detail', reason='r', requested_detail='user role'))
-    report = json.dumps([{'name': 'manage_issues', 'content': json.dumps({
-        'success': True, 'operation': 'cancel_preparation', 'active_issue': {'id': 'issue-2'}})}])
-    after_cancel = _completion_check(detail_state(), report)
-    assert 'return offer' in after_cancel(OperatorCompletion(action='cancelled', reason='r', issue_id='issue-1'))
-    assert after_cancel(OperatorCompletion(action='offer', reason='r', issue_id='issue-2')) is None
-
-
-def test_submit_activates_and_offers_the_next_queued_issue(monkeypatch):
-    state = ready_state()
-    state['pending_issues'] = [{'id': 'issue-2', 'description': 'Printing shows a blank page', 'source': 'no_answer'}]
-    monkeypatch.setattr(tools.ticket_submit, 'submit', Mock(return_value=({'ticket_number': 'TEST-2'}, [])))
-    monkeypatch.setattr(tools.ticket_api, 'ticket_client', lambda: object())
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    success = bound['submit_ticket'].invoke({'issue_id': 'issue-1', 'draft_version': 1})
-    assert state['active_issue']['id'] == 'issue-2' and state['pending_issues'] == []
-    result = _apply_completion(state, OperatorCompletion(action='submitted', reason='Created'),
-                               json.dumps([{'name': 'submit_ticket', 'content': success}]))
-    assert result['ticket_result']['submission_succeeded']
-    assert result['pending_customer_response'].kind == 'offer'
-    assert result['pending_customer_response'].issue_id == 'issue-2'
-    assert result['ticket_operator_result']['next_issue'] == 'Printing shows a blank page'
-
-
-def test_new_issue_during_an_offer_is_queued_and_the_offer_stays():
-    state = ready_state()
-    offer = PendingCustomerResponse(kind='offer', issue_id='issue-1')
-    state.update(pending_customer_response=offer, summary_shown=False, submission_requested=False)
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    queued = bound['manage_issues'].invoke({'operation': 'register', 'description': 'Archive button fails'})
-    result = _apply_completion(state, OperatorCompletion(action='offer', reason='Offer again', issue_id='issue-1'),
-                               json.dumps([{'name': 'manage_issues', 'content': queued}]))
-    assert result['ticket_operator_result']['action'] == 'queued'
-    assert result['ticket_operator_result']['queued_issue'] == 'Archive button fails'
-    assert result['pending_customer_response'] == offer
-    assert [issue['description'] for issue in result['pending_issues']] == ['Archive button fails']
-
-
-def test_two_new_issues_offer_the_first_and_queue_the_second():
-    state = ready_state()
-    state.update(active_issue=None, pending_customer_response=None, ticket_draft=None,
-                 summary_shown=False, submission_requested=False)
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    first = bound['manage_issues'].invoke({'operation': 'register', 'description': 'Login fails'})
-    second = bound['manage_issues'].invoke({'operation': 'register', 'description': 'Archive button fails'})
-    result = _apply_completion(state, OperatorCompletion(action='offer', reason='Offer the first', issue_id='issue-1'),
-                               json.dumps([{'name': 'manage_issues', 'content': first},
-                                           {'name': 'manage_issues', 'content': second}]))
-    assert result['ticket_operator_result']['action'] == 'offer'
-    assert result['pending_customer_response'].kind == 'offer'
-
-
-def test_already_submitted_problem_registers_nothing_and_names_the_ticket(monkeypatch):
-    state = ready_state()
-    state.update(active_issue=None, pending_customer_response=None, ticket_draft=None,
-                 summary_shown=False, submission_requested=False)
-    monkeypatch.setattr('ole5_chat.agent.nodes.ticket_enquiry.sheets.tickets', lambda: [
-        {'customer_email': 'ole5@example.com', 'ticket_number': 'T-1', 'title': 'Archive button not working'},
-        {'customer_email': 'other@example.com', 'ticket_number': 'T-2', 'title': 'Login fails'}])
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    listed = bound['check_submitted_tickets'].invoke({})
-    assert [t['ticket_number'] for t in json.loads(listed)['tickets']] == ['T-1']  # only this customer's tickets
-    report = json.dumps([{'name': 'check_submitted_tickets', 'content': listed}])
-    result = _apply_completion(state, OperatorCompletion(action='already_submitted', reason='Same problem as T-1',
-                                                         existing_ticket='T-1'), report)
-    assert result['ticket_operator_result']['action'] == 'already_submitted'
-    assert result['ticket_operator_result']['existing_ticket'] == 'T-1'
-    assert result['pending_customer_response'] is None and result['active_issue'] is None
-    # A ticket check_submitted_tickets did not return is not reported as the customer's ticket. It was clarify;
-    # naming a ticket the lookup never returned is an internal fault, not an unclear customer.
-    unlisted = OperatorCompletion(action='already_submitted', reason='Same problem as T-2', existing_ticket='T-2')
-    assert 'T-2' in _completion_check(state, report)(unlisted)  # the interpreter is told first
-    result = _apply_completion(state, unlisted, report)
-    assert result['ticket_operator_result']['action'] == 'workflow_failed'
-    assert result['ticket_operator_result']['existing_ticket'] is None
-
-
-def test_search_handoff_with_only_a_requirements_read_runs_the_agent_once_more(monkeypatch):
-    from langchain_core.messages import AIMessage, HumanMessage
-    from ole5_chat.agent.nodes import ticket_operator as node
-    state = ready_state()
-    state.update(active_issue=None, pending_customer_response=None, ticket_draft=None, summary_shown=False,
-                 submission_requested=False, last_worker='search', search_outcome='no_answer',
-                 messages=[HumanMessage(content='وش بريدي المسجل')])
-    monkeypatch.setattr('ole5_chat.agent.nodes.ticket_enquiry.sheets.tickets', lambda: [])
-    runs = []
-
-    class ScriptedAgent:
-        def __init__(self, tools):
-            self.tools = {tool.name: tool for tool in tools}
-
-        def invoke(self, payload):
-            runs.append(payload['messages'])
-            done = []
-            if len(runs) == 1:
-                # Reading the requirements is not a workflow step: it must not stop the second run.
-                call = {'name': 'get_ticket_requirements', 'args': {}, 'id': 'requirements', 'type': 'tool_call'}
-                done = [AIMessage(content='', tool_calls=[call]), self.tools['get_ticket_requirements'].invoke(call)]
-            else:
-                call = {'name': 'manage_issues', 'args': {'operation': 'register', 'description': 'Registered email'},
-                        'id': 'register', 'type': 'tool_call'}
-                done = [AIMessage(content='', tool_calls=[call]), self.tools['manage_issues'].invoke(call)]
-            return {'messages': [*payload['messages'], *done, AIMessage(content='handoff')]}
-
-    # Nothing could match the request, so the first run is not interpreted at all: one completion is enough.
-    completions = iter([OperatorCompletion(action='offer', reason='Registered', issue_id='issue-1')])
-    monkeypatch.setattr(node, 'create_agent', lambda **kwargs: ScriptedAgent(kwargs['tools']))
-    monkeypatch.setattr(node.llm, 'tool_client', lambda temperature: None)
-    monkeypatch.setattr(node.llm, 'structured', lambda *args, **kwargs: next(completions))
-    result = node.ticket_operator_node(state)
-    assert len(runs) == 2
-    assert runs[1][-1].type == 'human' and 'returned no submitted tickets' in runs[1][-1].content
-    assert result['ticket_operator_result']['action'] == 'offer'
-    assert result['active_issue']['description'] == 'Registered email'
-
-
-def test_registration_then_clarify_does_not_run_the_agent_again(monkeypatch):
-    sent, result = _search_handoff_run(monkeypatch, lambda: [], register=True, completion=OperatorCompletion(
-        action='clarify', reason='Interpreter mistake'))
-    assert sum(1 for message in sent if message.type == 'human') == 1  # one run: no system note was added
-    assert result['active_issue']['description'] == 'Registered email'
-
-
-def _search_handoff_run(monkeypatch, tickets, completion, register=False):
-    """Run the Operator node on a Search no_answer handoff with a scripted agent; returns what the agent was sent
-    and the node's result."""
-    from langchain_core.messages import AIMessage, HumanMessage
-    from ole5_chat.agent.nodes import ticket_operator as node
-    state = ready_state()
-    state.update(active_issue=None, pending_customer_response=None, ticket_draft=None, summary_shown=False,
-                 submission_requested=False, last_worker='search', search_outcome='no_answer',
-                 messages=[HumanMessage(content='وش بريدي المسجل')])
-    monkeypatch.setattr('ole5_chat.agent.nodes.ticket_enquiry.sheets.tickets', tickets)
-    sent = []
-
-    class ScriptedAgent:
-        def __init__(self, tools):
-            self.register = next(tool for tool in tools if tool.name == 'manage_issues')
-
-        def invoke(self, payload):
-            sent.extend(payload['messages'])
-            done = []
-            if register:
-                call = {'name': 'manage_issues', 'args': {'operation': 'register', 'description': 'Registered email'},
-                        'id': 'register', 'type': 'tool_call'}
-                done = [AIMessage(content='', tool_calls=[call]), self.register.invoke(call)]
-            return {'messages': [*payload['messages'], *done, AIMessage(content='handoff')]}
-
-    monkeypatch.setattr(node, 'create_agent', lambda **kwargs: ScriptedAgent(kwargs['tools']))
-    monkeypatch.setattr(node.llm, 'tool_client', lambda temperature: None)
-    monkeypatch.setattr(node.llm, 'structured', lambda *args, **kwargs: completion)
-    return sent, node.ticket_operator_node(state)
-
-
-def test_search_handoff_lookup_runs_in_code_and_reaches_agent_and_report(monkeypatch):
-    sent, result = _search_handoff_run(
-        monkeypatch,
-        lambda: [{'customer_email': 'ole5@example.com', 'ticket_number': 'T-1', 'title': 'Registered email'}],
-        OperatorCompletion(action='already_submitted', reason='Same request as T-1', existing_ticket='T-1'))
-    # The agent starts with the lookup already made: the call, then its result.
-    assert sent[-2].tool_calls[0]['name'] == 'check_submitted_tickets'
-    assert sent[-1].type == 'tool' and sent[-1].name == 'check_submitted_tickets'
-    assert [t['ticket_number'] for t in json.loads(sent[-1].content)['tickets']] == ['T-1']
-    # The report holds it too: already_submitted survives only for a ticket the lookup listed.
-    assert result['ticket_operator_result']['action'] == 'already_submitted'
-    assert result['ticket_operator_result']['existing_ticket'] == 'T-1'
-
-
-def test_failed_search_handoff_lookup_still_registers_and_offers(monkeypatch):
-    def unavailable():
-        raise OSError('sheet unavailable')
-
-    sent, result = _search_handoff_run(monkeypatch, unavailable, register=True, completion=OperatorCompletion(
-        action='offer', reason='Registered without the duplicate comparison', issue_id='issue-1'))
-    lookup = json.loads(sent[-1].content)
-    assert lookup['success'] is False and 'tickets' not in lookup  # a failure, not an empty ticket list
-    assert result['ticket_operator_result']['action'] == 'offer'
-    assert result['active_issue']['description'] == 'Registered email'
-    assert result['pending_customer_response'].kind == 'offer'
-
-
-def test_search_handoff_agent_that_registers_nothing_is_run_again(monkeypatch):
-    """Part 2: with no submitted ticket to match, an agent run that ends without registering is retried once."""
-    from langchain_core.messages import AIMessage, HumanMessage
-    from ole5_chat.agent.nodes import ticket_operator as node
-    state = ready_state()
-    state.update(active_issue=None, pending_customer_response=None, ticket_draft=None, summary_shown=False,
-                 submission_requested=False, last_worker='search', search_outcome='no_answer',
-                 messages=[HumanMessage(content='وش بريدي المسجل')])
-    monkeypatch.setattr('ole5_chat.agent.nodes.ticket_enquiry.sheets.tickets', lambda: [])
-    runs = []
-
-    class ScriptedAgent:
-        def __init__(self, tools):
-            self.register = next(tool for tool in tools if tool.name == 'manage_issues')
-
-        def invoke(self, payload):
-            runs.append(payload['messages'])
-            done = []
-            if len(runs) > 1:  # the first run makes no tool call; the retry registers
-                call = {'name': 'manage_issues', 'args': {'operation': 'register', 'description': 'Registered email'},
-                        'id': 'register', 'type': 'tool_call'}
-                done = [AIMessage(content='', tool_calls=[call]), self.register.invoke(call)]
-            return {'messages': [*payload['messages'], *done, AIMessage(content='No ticket is needed.')]}
-
-    monkeypatch.setattr(node, 'create_agent', lambda **kwargs: ScriptedAgent(kwargs['tools']))
-    monkeypatch.setattr(node.llm, 'tool_client', lambda temperature: None)
-    monkeypatch.setattr(node.llm, 'structured', lambda *args, **kwargs: OperatorCompletion(
-        action='offer', reason='Registered on the retry', issue_id='issue-1'))
-    result = node.ticket_operator_node(state)
-    assert len(runs) == 2
-    assert result['active_issue']['description'] == 'Registered email'
-    assert result['ticket_operator_result']['action'] == 'offer'
-    assert result['pending_customer_response'].kind == 'offer'
-
-
-def test_clarify_after_a_successful_register_offers_the_issue():
-    """Part 3: a registered issue is never left active with nothing pending."""
-    from ole5_chat.agent.nodes.ticket_operator import _completion_check
-    state = ready_state()
-    state.update(active_issue=None, pending_customer_response=None, ticket_draft=None,
-                 summary_shown=False, submission_requested=False)
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    registered = bound['manage_issues'].invoke({'operation': 'register', 'description': 'Registered email'})
-    report = json.dumps([{'name': 'manage_issues', 'content': registered}])
-    clarify = OperatorCompletion(action='clarify', reason='Nothing to do')
-    # The model is told that clarify does not fit a registration it made.
-    assert _completion_check(state, report)(clarify) is not None
-    # If it keeps clarify, the registered issue is offered anyway.
-    result = _apply_completion(state, clarify, report)
-    assert result['ticket_operator_result']['action'] == 'offer'
-    assert result['pending_customer_response'].kind == 'offer'
-    assert result['pending_customer_response'].issue_id == 'issue-1'
-
-
-def test_search_handoff_that_never_registers_is_a_workflow_failure(monkeypatch):
-    def unavailable():
-        raise OSError('sheet unavailable')
-
-    for tickets, said in ((lambda: [], 'returned no submitted tickets'), (unavailable, 'The lookup failed')):
-        sent, result = _search_handoff_run(monkeypatch, tickets, completion=None)  # the interpreter is never needed
-        notes = [m.content for m in sent if m.type == 'human' and 'Note from the system' in m.content]
-        assert len(notes) == 1 and said in notes[0]  # one more run, told what the lookup showed
-        assert result['ticket_operator_result']['action'] == 'workflow_failed'
-        assert result['active_issue'] is None and result['pending_customer_response'] is None
-
-
-def test_search_handoff_with_a_ticket_to_match_and_no_valid_match_is_run_again_then_fails(monkeypatch):
-    sent, result = _search_handoff_run(
-        monkeypatch,
-        lambda: [{'customer_email': 'ole5@example.com', 'ticket_number': 'T-1', 'title': 'Printing'}],
-        completion=OperatorCompletion(action='clarify', reason='No match named'))
-    notes = [m.content for m in sent if m.type == 'human' and 'Note from the system' in m.content]
-    assert len(notes) == 1 and 'identify the matching ticket or issue' in notes[0]
-    assert result['ticket_operator_result']['action'] == 'workflow_failed'
-
-
-def test_two_registrations_in_one_turn_offer_the_first_from_the_tool_results():
-    state = ready_state()
-    state.update(active_issue=None, pending_customer_response=None, ticket_draft=None,
-                 summary_shown=False, submission_requested=False)
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    report = json.dumps([
-        {'name': 'manage_issues', 'content': bound['manage_issues'].invoke(
-            {'operation': 'register', 'description': 'Login fails'})},
-        {'name': 'manage_issues', 'content': bound['manage_issues'].invoke(
-            {'operation': 'register', 'description': 'Archive button fails'})}])
-    derived = _completion_from_tools(state, report)
-    assert (derived.action, derived.issue_id) == ('offer', 'issue-1')
-    result = _apply_completion(state, OperatorCompletion(action='clarify', reason='Unsure'), report)
-    assert result['ticket_operator_result']['action'] == 'offer'
-    assert result['ticket_operator_result']['queued_issue'] == 'Archive button fails'  # the second is still noted
-    # A draft saved for the first issue before the second was queued is not sent back to an offer.
-    first, second = json.loads(report)
-    saved = {'name': 'save_ticket_draft', 'content': json.dumps(
-        {'success': True, 'operation': 'save_ticket_draft', 'summary_ready': True, 'missing_customer_details': []})}
-    assert _completion_from_tools(state, json.dumps([first, saved, second])).action == 'show_summary'
-
-
-def test_clarify_after_a_queued_registration_is_queued_and_keeps_the_waiting_summary():
-    state = ready_state()  # issue-1 active, its summary waiting
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    report = json.dumps([{'name': 'manage_issues', 'content': bound['manage_issues'].invoke(
-        {'operation': 'register', 'description': 'Printing fails'})}])
-    clarify = OperatorCompletion(action='clarify', reason='Unsure')
-    assert 'queued' in _completion_check(state, report)(clarify)
-    result = _apply_completion(state, clarify, report)
-    assert result['ticket_operator_result']['action'] == 'queued'
-    assert result['pending_customer_response'].kind == 'summary' and result['summary_shown']
-
-
-def test_clarify_after_a_saved_draft_follows_the_draft_result():
-    state = detail_state()
-    saved = {'success': True, 'operation': 'save_ticket_draft', 'summary_ready': False,
-             'missing_customer_details': ['page']}
-    report = json.dumps([{'name': 'save_ticket_draft', 'content': json.dumps(saved)}])
-    result = _apply_completion(state, OperatorCompletion(action='clarify', reason='Unsure'), report)
-    assert result['ticket_operator_result']['action'] == 'request_detail'
-    assert result['ticket_operator_result']['requested_detail'] == 'page'
-    ready = json.dumps([{'name': 'save_ticket_draft', 'content': json.dumps(
-        {**saved, 'summary_ready': True, 'missing_customer_details': []})}])
-    result = _apply_completion(state, OperatorCompletion(action='workflow_failed', reason='Unsure'), ready)
-    assert result['ticket_operator_result']['action'] == 'show_summary'
-
-
-def test_failed_preparation_is_a_workflow_failure_and_the_offer_still_waits():
-    state = ready_state()
-    state.update(pending_customer_response=PendingCustomerResponse(kind='offer', issue_id='issue-1'),
-                 ticket_draft=None, summary_shown=False, submission_requested=False)
-    report = json.dumps([{'name': 'save_ticket_draft', 'content': json.dumps(
-        {'success': False, 'operation': 'save_ticket_draft', 'classification_succeeded': False, 'error': 'down'})}])
-    failed = _completion_from_tools(state, report)
-    assert failed.action == 'workflow_failed'
-    assert _completion_check(state, report)(failed) is None
-    result = _apply_completion(state, failed, report)
-    assert result['ticket_operator_result']['action'] == 'workflow_failed'
-    assert result['pending_customer_response'].kind == 'offer'  # the customer's yes can be given again
-    assert result['active_issue']['id'] == 'issue-1'
-
-
-def test_registration_then_failed_preparation_stays_a_failure_and_keeps_the_issue_with_its_offer():
-    state = ready_state()
-    state.update(active_issue=None, pending_customer_response=None, ticket_draft=None,
-                 summary_shown=False, submission_requested=False)
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    report = json.dumps([
-        {'name': 'manage_issues', 'content': bound['manage_issues'].invoke(
-            {'operation': 'register', 'description': 'Change the email'})},
-        {'name': 'save_ticket_draft', 'content': json.dumps(
-            {'success': False, 'operation': 'save_ticket_draft', 'classification_succeeded': False, 'error': 'down'})}])
-    assert _completion_from_tools(state, report).action == 'workflow_failed'  # the registration does not cover it
-    check = _completion_check(state, report)
-    assert 'draft step failed' in check(OperatorCompletion(action='offer', reason='Registered', issue_id='issue-1'))
-    assert check(OperatorCompletion(action='workflow_failed', reason='Preparation failed')) is None
-    result = _apply_completion(state, OperatorCompletion(action='offer', reason='Registered'), report)
-    assert result['ticket_operator_result']['action'] == 'workflow_failed'
-    assert result['active_issue']['description'] == 'Change the email'  # the registered issue is kept
-    assert result['pending_customer_response'].kind == 'offer'  # and a yes can prepare it again
-
-
-def test_draft_step_on_the_active_issue_is_not_hidden_by_an_issue_queued_after_it():
-    state = ready_state()
-    state.update(pending_customer_response=PendingCustomerResponse(kind='offer', issue_id='issue-1'),
-                 ticket_draft=None, summary_shown=False, submission_requested=False)
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    report = json.dumps([
-        {'name': 'save_ticket_draft', 'content': json.dumps(
-            {'success': True, 'operation': 'save_ticket_draft', 'summary_ready': False,
-             'missing_customer_details': ['page']})},
-        {'name': 'manage_issues', 'content': bound['manage_issues'].invoke(
-            {'operation': 'register', 'description': 'Printing fails'})}])
-    assert _completion_from_tools(state, report).action == 'request_detail'
-    queued = OperatorCompletion(action='queued', reason='Printing noted')
-    assert 'request_detail' in _completion_check(state, report)(queued)
-    result = _apply_completion(state, queued, report)
-    assert result['ticket_operator_result']['action'] == 'request_detail'
-    assert result['pending_customer_response'].kind == 'detail'  # the accepted offer moved on to its detail
-    assert result['ticket_operator_result']['queued_issue'] == 'Printing fails'  # the queued issue is still a fact
-
-
-def test_a_match_to_an_existing_issue_must_name_an_issue_that_exists():
-    state = ready_state()  # issue-1 active, its summary waiting
-    state['pending_issues'] = [{'id': 'issue-2', 'description': 'Printing fails'}]
-    check = _completion_check(state, '[]', {'queued', 'show_summary'})
-    assert 'issue-2' in check(OperatorCompletion(action='queued', reason='Same', issue_id='does-not-exist'))
-    assert 'issue-2' in check(OperatorCompletion(action='queued', reason='Same'))
-    assert check(OperatorCompletion(action='queued', reason='Same', issue_id='issue-2')) is None
-    assert 'issue-1' in check(OperatorCompletion(action='show_summary', reason='Same', issue_id='issue-9'))
-    assert check(OperatorCompletion(action='show_summary', reason='Same', issue_id='issue-1')) is None
-
-
-def test_interpreter_that_keeps_clarify_after_a_registration_is_overruled_by_the_tool_results(model, operator_model):
-    from langchain_core.messages import HumanMessage
-    from ole5_chat.agent.nodes.ticket_operator import ticket_operator_node
-    state = ready_state()
-    state.update(active_issue=None, pending_customer_response=None, ticket_draft=None, summary_shown=False,
-                 submission_requested=False, messages=[HumanMessage(content='غيروا إيميلي')])
-    operator_model.call('manage_issues', operation='register', description='Change the email')
-    clarify = OperatorCompletion(action='clarify', reason='Unsure')
-    model.add(clarify, clarify, clarify)  # refused every time; the last one is not kept
+    state.update(ticket_draft=None, pending_customer_response=PendingCustomerResponse(kind="offer", issue_id="issue-1"))
+    operator_model.call("save_details")
+    operator_model.call("save_details", values={"phone os": "iOS 17"})
     result = ticket_operator_node(state)
-    assert result['ticket_operator_result']['action'] == 'offer'
-    assert result['pending_customer_response'].kind == 'offer'
+    assert result["ticket_draft"]["required"] == {"phone os": "iOS 17"}
+    assert result["ticket_operator_result"]["action"] == "show_summary"
 
 
-def test_tool_agent_crash_before_any_tool_is_a_workflow_failure_and_keeps_the_pending_step(model, operator_model):
-    from langchain_core.messages import HumanMessage
-    from ole5_chat.agent.nodes.ticket_operator import ticket_operator_node
-    state = detail_state()
-    state['messages'] = [HumanMessage(content='صفحة الأرشيف')]
-    operator_model.fail(RuntimeError('connection lost'))
+def test_ready_summary_stops_before_premature_submission(monkeypatch, operator_model):
+    classifier(monkeypatch, {})
+    api = submit_api(monkeypatch)
+    state = ready_state()
+    state.update(ticket_draft=None, pending_customer_response=PendingCustomerResponse(kind="offer", issue_id="issue-1"))
+    operator_model.call("save_details")
+    operator_model.call("confirm_submission")
     result = ticket_operator_node(state)
-    assert result['ticket_operator_result']['action'] == 'workflow_failed'
-    assert result['pending_customer_response'].kind == 'detail'
-    assert result['pending_customer_response'].item == 'page'
+    assert result["ticket_operator_result"]["action"] == "show_summary"
+    assert len(operator_model.replies) == 1
+    assert "confirm_submission" not in operator_model.bound
+    api.assert_not_called()
 
 
-def test_submit_button_with_no_submission_attempt_is_a_workflow_failure():
+def test_offer_stops_before_unauthorized_preparation(operator_model):
     state = ready_state()
-    state['input_event'] = 'submit'
-    check = _completion_check(state, '[]')
-    assert 'submit_ticket was not called' in check(OperatorCompletion(action='show_summary', reason='Still waiting'))
-    failed = OperatorCompletion(action='workflow_failed', reason='submit_ticket was not called')
-    assert check(failed) is None
-    result = _apply_completion(state, failed, '[]')
-    assert result['pending_customer_response'].kind == 'summary' and result['summary_shown']
+    state.update(active_issue=None, ticket_draft=None, pending_customer_response=None,
+                 intent="question", search_outcome="answered", explicit_ticket_request=True)
+    operator_model.call("register_request", description="Archive fails")
+    operator_model.call("save_details")
+    result = ticket_operator_node(state)
+    assert result["ticket_operator_result"]["action"] == "offer"
+    assert result["ticket_draft"] is None
+    assert len(operator_model.replies) == 1
 
 
-def test_workflow_failure_reaches_respond_as_its_own_stage_and_fallback():
-    from ole5_chat.agent import ticket_action_guard
-    from ole5_chat.agent.prompts.respond import STAGE_GUIDANCE
-    from ole5_chat.agent.turn_sheet import build_turn_sheet
-    state = ready_state()
-    state.update(pending_customer_response=PendingCustomerResponse(kind='offer', issue_id='issue-1'),
-                 ticket_operator_result={'action': 'workflow_failed'}, language='en')
-    sheet = build_turn_sheet(state, 'en')
-    assert sheet['stage'] == 'workflow_failed' and sheet['pending_kind'] == 'offer'
-    assert 'internal problem' in sheet['operator']
-    assert 'do not ask them to clarify' in STAGE_GUIDANCE['workflow_failed']
-    from ole5_chat.agent.prompts.respond import turn_note
-    assert 'ticket offer waiting for a yes or no' in turn_note(sheet)  # the waiting step reaches Respond
-    fallback = ticket_action_guard.fallback(state)
-    assert fallback.startswith('Sorry, a problem on my side') and 'Would you like a support ticket' in fallback
-
-
-def test_clarify_carries_its_question_to_respond_and_keeps_the_waiting_step():
-    from ole5_chat.agent.prompts.respond import turn_note
-    from ole5_chat.agent.turn_sheet import build_turn_sheet
-    state = ready_state()  # issue-1 active, its summary waiting
-    check = _completion_check(state, '[]')
-    assert 'clarification_question' in check(OperatorCompletion(action='clarify', reason='Unreadable reply'))
-    assert 'clarification_question' in check(
-        OperatorCompletion(action='clarify', reason='Unreadable reply', clarification_question='  '))
-    question = 'Do you want to change the translation ticket summary, or submit it as it is?'
-    clarify = OperatorCompletion(action='clarify', reason='Unreadable reply', clarification_question=question)
-    assert check(clarify) is None
-    result = _apply_completion(state, clarify, '[]')
-    assert result['ticket_operator_result']['clarification_question'] == question
-    assert result['pending_customer_response'].kind == 'summary' and result['summary_shown']
-    state.update(result)
-    sheet = build_turn_sheet(state, 'en')
-    assert sheet['stage'] == 'clarify' and sheet['clarification_question'] == question
-    assert f'Question the ticket workflow needs answered: {question}' in turn_note(sheet)
-
-
-def test_clarification_question_is_dropped_when_the_tool_results_replace_clarify():
-    state = ready_state()
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    report = json.dumps([{'name': 'manage_issues', 'content': bound['manage_issues'].invoke(
-        {'operation': 'register', 'description': 'Printing fails'})}])
-    clarify = OperatorCompletion(action='clarify', reason='Unsure', clarification_question='Which one?')
-    result = _apply_completion(state, clarify, report)
-    assert result['ticket_operator_result']['action'] == 'queued'
-    assert result['ticket_operator_result']['clarification_question'] is None
-    offer = OperatorCompletion(action='show_summary', reason='Waiting', clarification_question='Which one?')
-    assert _apply_completion(state, offer, '[]')['ticket_operator_result']['clarification_question'] is None
-
-
-def test_cancel_with_nothing_active_is_not_a_success():
+def test_classifier_input_starts_at_the_issue_and_retains_saved_facts():
     state = detail_state()
-    state['active_issue'] = None
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    result = json.loads(bound['manage_issues'].invoke({'operation': 'cancel_preparation'}))
-    assert not result['success'] and 'nothing to cancel' in result['error']
+    state["active_issue"].update(description="Archive fails", messages_from=1)
+    state["messages"] = [HumanMessage(content="Printing is broken"), HumanMessage(content="Archive fails")]
+    draft = TicketDraft.model_validate(state["ticket_draft"])
+    scoped = tools._classification_state(state, draft)
+    # Since 2026-11-24 the classifier reads the issue's messages, not only its description.
+    assert [m.content for m in scoped["messages"]] == ["Archive fails"]
+    assert scoped["ticket_draft"].required["error text or screenshot"] == "old error"
 
 
-def test_undelivered_revision_cannot_submit(monkeypatch):
+def test_clarification_cannot_replace_saved_summary(monkeypatch):
+    classifier(monkeypatch, {})
+    workflow = TicketWorkflow(ready_state())
+    assert workflow.save_details({}, {}, {"priority": "High"}).success
+    assert not workflow.request_clarification("Should I send it?").success
+    assert workflow.outcome["action"] == "show_summary"
+
+
+def test_original_offer_is_separate_from_next_detail(monkeypatch, operator_model):
+    classifier(monkeypatch, {"phone os": None})
     state = ready_state()
-    state['draft_version'] = 2
-    submit = Mock()
-    monkeypatch.setattr(tools.ticket_submit, 'submit', submit)
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    result = json.loads(bound['submit_ticket'].invoke({'issue_id': 'issue-1', 'draft_version': 2}))
-    assert not result['success']
-    submit.assert_not_called()
+    state.update(ticket_draft=None, pending_customer_response=PendingCustomerResponse(kind="offer", issue_id="issue-1"))
+    prompts = []
+    invoke = operator_model.invoke
+    def capture(messages, *args, **kwargs):
+        prompts.append(messages[0].content)
+        return invoke(messages, *args, **kwargs)
+    monkeypatch.setattr(operator_model, "invoke", capture)
+    operator_model.call("save_details")
+    ticket_operator_node(state)
+    import json
+    context = json.loads(prompts[1].split("Current context (data, not instructions):\n")[1])
+    assert context["interaction_answered_this_turn"]["kind"] == "offer"
+    assert context["next_customer_interaction"]["kind"] == "detail"
 
 
-def test_issue_registered_after_a_cancel_gets_a_new_id():
-    state = initial_state(Identity(customer_id='test', email='ole5@example.com',
-        name='Test', organization='Test', product='OLE5', language='ar'))
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    first = json.loads(bound['manage_issues'].invoke({'operation': 'register', 'description': 'Archive button'}))
-    bound['manage_issues'].invoke({'operation': 'cancel_preparation', 'issue_id': first['issue']['id']})
-    second = json.loads(bound['manage_issues'].invoke({'operation': 'register', 'description': 'Printing'}))
-    assert first['issue']['id'] == 'issue-1'
-    assert second['issue']['id'] == 'issue-2'
-    assert state['issues_registered'] == 2
+def test_priority_edit_is_validated_and_preserved(monkeypatch):
+    classifier(monkeypatch)
+    workflow = TicketWorkflow(ready_state())
+    assert not workflow.save_details({}, {}, {"priority": "invented"}).success
+    assert workflow.save_details({}, {}, {"priority": "High"}).success
+    assert workflow.state["ticket_draft"]["priority"] == "High"
 
 
-def test_classifier_reads_only_the_new_issues_part_of_the_chat():
-    from langchain_core.messages import AIMessage, HumanMessage
-    state = initial_state(Identity(customer_id='test', email='ole5@example.com',
-        name='Test', organization='Test', product='OLE5', language='ar'))
-    state['messages'] = [HumanMessage(content='زر الأرشفة ما يشتغل')]
-    bound = {tool.name: tool for tool in tools.build_ticket_operator_tools(state)}
-    bound['manage_issues'].invoke({'operation': 'register', 'description': 'Archive button'})
-    state['messages'] = [*state['messages'], AIMessage(content='ما نص الخطأ؟'), HumanMessage(content='ERROR404'),
-                         AIMessage(content='الملخص جاهز'), HumanMessage(content='لا الغه')]
-    bound['manage_issues'].invoke({'operation': 'cancel_preparation', 'issue_id': 'issue-1'})
-    state['messages'] = [*state['messages'], AIMessage(content='أوقفت التحضير.'),
-                         HumanMessage(content='ولا موظف يقدر يسجل دخول')]
-    second = json.loads(bound['manage_issues'].invoke({'operation': 'register', 'description': 'Nobody can sign in'}))
-    assert second['issue']['messages_from'] == 4  # the cancel turn's message; the archive details stay out
-    classified = tools._classification_state(state, TicketDraft(product='OLE5'))
-    assert [m.content for m in classified['messages']] == ['لا الغه', 'أوقفت التحضير.', 'ولا موظف يقدر يسجل دخول']
+def test_failed_edit_cannot_be_followed_by_submission_of_old_summary(monkeypatch):
+    api = submit_api(monkeypatch)
+    monkeypatch.setattr(tools.ticket_classifier, "classify", lambda _: {"note": "failed"})
+    workflow = TicketWorkflow(ready_state())
+    assert not workflow.save_details({}, {}, {"summary": "Requested correction"}).success
+    assert not workflow.confirm_submission().success
+    assert api.call_count == 0
 
 
-def test_operator_receives_versions():
-    prompt = ticket_operator_tool_prompt(ready_state())
-    assert 'Current draft version: 1' in prompt
-    assert 'Delivered summary version: 1' in prompt
+@pytest.mark.parametrize("explicit", [False, True])
+def test_return_direct_is_used_only_when_closing_cannot_require_next_preparation(explicit):
+    state = ready_state()
+    state["explicit_ticket_request"] = explicit
+    bound = {t.name: t for t in build_ticket_operator_tools(TicketWorkflow(state))}
+    assert bound["request_clarification"].return_direct
+    assert bound["confirm_submission"].return_direct is not explicit
+    assert not bound["cancel_preparation"].return_direct
+    assert not bound["register_request"].return_direct
+    assert not bound["save_details"].return_direct
+
+
+def test_agent_preserves_roles_and_refreshes_context_after_registration(monkeypatch, operator_model):
+    classifier(monkeypatch, {})
+    state = ready_state()
+    state.update(active_issue=None, ticket_draft=None, pending_customer_response=None,
+                 intent="needs_ticket", explicit_ticket_request=True,
+                 messages=[AIMessage(content="What is the problem?"), HumanMessage(content="Open a ticket for search.")])
+    calls = []
+    invoke = operator_model.invoke
+    def capture(messages, *args, **kwargs):
+        calls.append(messages)
+        return invoke(messages, *args, **kwargs)
+    monkeypatch.setattr(operator_model, "invoke", capture)
+    operator_model.call("register_request", description="Search fails")
+    operator_model.call("save_details")
+    result = ticket_operator_node(state)
+    assert [m.type for m in calls[0]] == ["system", "ai", "human"]
+    assert calls[0][-2].content == "What is the problem?"
+    assert '"active_issue": null' in calls[0][0].content
+    assert '"description": "Search fails"' in calls[1][0].content
+    assert '"action": "offer"' in calls[1][0].content
+    assert result["ticket_operator_result"]["action"] == "show_summary"
+
+
+def test_answered_explicit_request_routes_to_offer_without_preparation(operator_model):
+    from ole5_chat.agent.nodes.router import router_node
+    from ole5_chat.agent.prompts.respond import turn_note
+    state = ready_state()
+    state.update(active_issue=None, ticket_draft=None, pending_customer_response=None,
+                 intent="question", last_worker="search", search_outcome="answered", explicit_ticket_request=True,
+                 current_references=[{"relation": "DIRECT", "text": "Supported answer"}])
+    assert router_node(state)["next_target"] == "ticket_operator"
+    operator_model.call("register_request", description="Search question")
+    result = ticket_operator_node(state)
+    assert result["ticket_draft"] is None
+    assert not result["active_issue"]["preparation_authorized"]
+    assert result["ticket_operator_result"]["action"] == "offer"
+    sheet = build_turn_sheet({**state, **result}, "en")
+    assert sheet["stage"] == "answered"
+    assert "After the supported answer" in turn_note(sheet)
+    assert "Offer to open a ticket" in turn_note(sheet)
+    followup = TicketWorkflow({**state, **result})
+    followup.match_existing_request("active_issue", result["active_issue"]["id"])
+    assert not followup.save_details({}, {}).success
+
+
+def test_decline_and_explicit_new_request_prepares_new_issue(monkeypatch, operator_model):
+    classifier(monkeypatch, {})
+    state = ready_state()
+    state.update(ticket_draft=None, explicit_ticket_request=True,
+                 pending_customer_response=PendingCustomerResponse(kind="offer", issue_id="issue-1"))
+    operator_model.call("register_request", description="Search is slow")
+    operator_model.call("cancel_preparation")
+    operator_model.call("save_details")
+    result = ticket_operator_node(state)
+    assert result["ticket_operator_result"]["cancelled_issue"] == "Translation question"
+    assert result["ticket_operator_result"]["action"] == "show_summary"
+    assert result["active_issue"]["description"] == "Search is slow"
+    assert result["active_issue"]["preparation_authorized"]
+    assert not result["ticket_operator_result"].get("queued_issue")
+    assert not result["pending_issues"]
+
+
+def test_submission_preserves_receipt_while_preparing_previously_authorized_queue(monkeypatch, operator_model):
+    from ole5_chat.agent.nodes.finalize import finalize_node
+    from ole5_chat.agent.prompts.respond import turn_note
+    classifier(monkeypatch, {})
+    api = submit_api(monkeypatch)
+    state = ready_state()
+    state["pending_issues"] = [{"id": "issue-2", "description": "Search fails", "preparation_authorized": True}]
+    operator_model.call("confirm_submission")
+    operator_model.call("save_details")
+    result = ticket_operator_node(state)
+    assert api.call_count == 1
+    assert result["ticket_operator_result"]["action"] == "submitted"
+    assert result["ticket_operator_result"]["next_action"] == "show_summary"
+    assert result["pending_customer_response"].issue_id == "issue-2"
+    sheet = build_turn_sheet({**state, **result}, "en")
+    assert sheet["ticket_number"] == "TEST-1"
+    assert sheet["next_issue"] == "Search fails"
+    assert "preparation already authorized" in turn_note(sheet)
+    assert "now offered" not in turn_note(sheet)
+    assert finalize_node({**state, **result})["summary_delivered_version"] == result["draft_version"]
+
+
+def test_explicit_queue_consent_waits_behind_ordinary_issue():
+    state = ready_state()
+    state.update(explicit_ticket_request=True, pending_issues=[{"id": "issue-2", "description": "First in queue"}])
+    workflow = TicketWorkflow(state)
+    workflow.lookup()
+    workflow.register_request("Explicitly requested last")
+    workflow.cancel_preparation()
+    assert not workflow.closed
+    assert workflow.state["active_issue"]["description"] == "First in queue"
+    assert workflow.state["pending_customer_response"].kind == "offer"
+    assert workflow.state["pending_issues"][0]["preparation_authorized"]
+
+
+def test_exact_duplicate_does_not_register_or_consume_issue_id():
+    workflow = TicketWorkflow(ready_state())
+    workflow.lookup()
+    assert not workflow.register_request("  TRANSLATION   question  ").success
+    assert workflow.state["issues_registered"] == 1
+    assert not workflow.state["pending_issues"]
+
+
+def test_type_change_drops_no_longer_applicable_details(monkeypatch):
+    classifier(monkeypatch, {})
+    workflow = TicketWorkflow(detail_state())
+    workflow.save_details({}, {}, {"summary": "A general question"})
+    assert workflow.state["ticket_draft"]["required"] == {}
+    assert workflow.outcome["action"] == "show_summary"
+
+
+def test_reclassification_preserves_skipped_detail(monkeypatch):
+    classifier(monkeypatch, {"page": "invented", "error text or screenshot": None})
+    state = detail_state()
+    state["ticket_draft"]["required"]["page"] = "declined"
+    workflow = TicketWorkflow(state)
+    workflow.save_details({"error text or screenshot": "New error"}, {})
+    assert workflow.state["ticket_draft"]["required"]["page"] == "declined"
+
+
+def test_next_turn_registration_never_reuses_finished_issue_id():
+    workflow = TicketWorkflow(ready_state())
+    workflow.cancel_preparation()
+    next_turn = TicketWorkflow({**workflow.state, **workflow.finish(), "intent": "needs_ticket"})
+    next_turn.lookup()
+    next_turn.register_request("New problem")
+    assert next_turn.state["active_issue"]["id"] == "issue-2"
+
+
+def test_cancel_first_then_register_and_prepare(monkeypatch, operator_model):
+    classifier(monkeypatch, {})
+    state = ready_state()
+    state.update(ticket_draft=None, explicit_ticket_request=True,
+                 pending_customer_response=PendingCustomerResponse(kind="offer", issue_id="issue-1"))
+    operator_model.call("cancel_preparation")
+    operator_model.call("register_request", description="Notifications missing")
+    operator_model.call("save_details")
+    result = ticket_operator_node(state)
+    assert result["active_issue"]["description"] == "Notifications missing"
+    assert result["ticket_operator_result"]["action"] == "show_summary"
+    assert result["ticket_operator_result"]["cancelled_issue"] == "Translation question"
+    assert result["active_issue"]["preparation_authorized"]
+
+
+def test_cancel_advances_queue_without_reregistering(operator_model):
+    state = ready_state()
+    state["pending_issues"] = [{"id": "issue-2", "description": "Notifications missing"}]
+    operator_model.call("cancel_preparation")
+    result = ticket_operator_node(state)
+    assert result["active_issue"]["id"] == "issue-2"
+    assert result["pending_customer_response"].kind == "offer"
+    assert not result["pending_issues"]
+    assert not result["ticket_draft"]
+    assert result["ticket_operator_result"]["cancelled_issue"] == "Translation question"
+
+
+def test_queue_consent_survives_until_a_later_turn(monkeypatch, operator_model):
+    classifier(monkeypatch, {})
+    state = ready_state()
+    state["explicit_ticket_request"] = True
+    first = TicketWorkflow(state)
+    first.lookup()
+    first.register_request("Notifications missing")
+    later = {**state, **first.finish(), "explicit_ticket_request": False}
+    operator_model.call("cancel_preparation")
+    operator_model.call("save_details")
+    result = ticket_operator_node(later)
+    assert result["active_issue"]["description"] == "Notifications missing"
+    assert result["ticket_operator_result"]["action"] == "show_summary"
+    assert result["active_issue"]["preparation_authorized"]
+
+
+def test_old_decline_cannot_cancel_the_next_queued_issue():
+    state = ready_state()
+    state["pending_issues"] = [{"id": "issue-2", "description": "Notifications missing"}]
+    workflow = TicketWorkflow(state)
+    assert workflow.cancel_preparation().success
+    assert not workflow.cancel_preparation().success
+    assert workflow.state["active_issue"]["id"] == "issue-2"

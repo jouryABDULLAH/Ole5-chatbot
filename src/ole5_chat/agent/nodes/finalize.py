@@ -23,6 +23,7 @@ def finalize_node(state: AgentState) -> dict:
         "input_event": None,
         "route_reason": None,
         "explicit_ticket_request": False,
+        "urgent_request": False,
         "courtesy_only": False,
         "current_request": None,
         "current_references": [],
@@ -34,8 +35,6 @@ def finalize_node(state: AgentState) -> dict:
         "ticket_result": None,
         "ticket_operator_result": None,
         "ticket_enquiry_result": None,
-        "manager_action": None,
-        "manager_reason": None,
         "answered_detail": None,
         "reply": None,
         "validation_outcome": None,
@@ -45,7 +44,9 @@ def finalize_node(state: AgentState) -> dict:
         "sources": [],
         "source_details": [],
     }
-    if state.get("summary_shown") and state.get("draft_version") is not None:
+    operator = state.get("ticket_operator_result") or {}
+    if ((operator.get("action") == "show_summary" or operator.get("next_action") == "show_summary")
+            and state.get("summary_shown") and state.get("draft_version") is not None):
         result["summary_delivered_version"] = state["draft_version"]
     # Kept only behind a real answer: a no-answer or partial turn's passages are not "the latest supported answer".
     if (state.get("search_outcome") == "answered" and state.get("current_references")

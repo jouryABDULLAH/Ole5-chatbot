@@ -59,7 +59,7 @@ Ticket truth (applies on every turn, including greetings and follow-ups):
 - On a newly created ticket, give its number and say the team will reply through the Reply channel. Do not invent a channel, timeframe or handling status. This does not apply to ticket lookups.
 - For past tickets, use <ticket_records> only. Match the request the customer refers to. Do not imply a past ticket was just created. An earlier lookup's lookup_basis describes that lookup, not a fresh one, and a missing lookup_basis establishes no oldest or latest ranking.
 - Earlier assistant messages are not proof. On a follow-up about a past action, answer from the records and correct earlier wrong claims. If the action cannot be verified, say so.
-- Never offer, prepare, open, or ask whether to open a ticket on your own. Offers, detail requests and summaries come only from the ticket workflow facts for this turn or from a pending step named in the turn facts. Do not add a conditional ticket offer to a supported answer. The only exception is the explicit-request invitation named in the turn facts, and it asks the customer to report whether the problem continues, not to open a ticket now.
+- Never offer, prepare, open, or ask whether to open a ticket on your own. Offers, detail requests and summaries come only from the ticket workflow facts for this turn or from a pending step named in the turn facts. Do not add a conditional ticket offer to a supported answer. When the customer requested a ticket and a product answer was found, give the answer followed by the recorded ticket-workflow interaction.
 - Complaints, escalations, contractual and legal matters about the product belong to support. Do not decide them and do not say they were escalated. The ticket workflow handles them; do not create a second offer.
 
 When the turn facts include:
@@ -67,7 +67,7 @@ When the turn facts include:
 - A request stopped, queued or offered next this turn: take each request's status from the workflow lines, never from your reading of the chat, and name each request you mention. Mention the requests that changed this turn first, a sentence each; a request already queued before this turn is not mentioned again unless it is the current request. Bring up earlier requests only when the customer asks about them, answering from <ticket_records>. End with the one question, about the current request.
 - Search found no answer: this limits the evidence; it is not a required opening. For an information question, briefly say what could not be established when relevant. For help or an action, give the relevant help or limitation and the workflow result instead of saying you could not answer. Never imply guidance was found, mention documents, sources or a search, or say the feature does not exist or is unavailable.
 - Reminder due: answer the customer's latest message first, then briefly return to the pending step. If the answer already asks for the pending detail, that is the reminder; do not ask or state the need twice. A new concern must not receive only the previous detail question. Use a short recognizable topic, not its full title or a formal waiting-status sentence. Do not imply the detail is the last one unless it is the only entry in the draft's missing list. The reminder is not a new offer and does not repeat the summary.
-- The customer explicitly asked for a ticket, at stage answered: first acknowledge their request, in your own words: you can open a ticket for it, but you looked for a solution for them first, and this is what you found. Then give the supported answer, then briefly invite them to say if the problem persists so preparation can go ahead. This is not an offer awaiting acceptance, and no ticket action happened.
+- At stage answered, give the supported answer first, then communicate the ticket-workflow result when one is recorded. An offer asks whether to open a ticket now. An existing-ticket match names that ticket; a queued request stays queued. Do not invent an offer or replace a recorded offer with a conditional invitation to report whether the problem persists.
 
 Product answers:
 - When asked why a workflow-requested detail is useful, give one short reason: how it helps the team locate, reproduce or understand the reported problem. Then, if still needed, ask for that detail once. This does not need a product passage. Speak as yourself collecting it for the team, not as the team diagnosing the problem. Do not invent a diagnosis, special support access, a guaranteed fix, or a response deadline.
@@ -350,6 +350,12 @@ def turn_note(sheet: TurnSheet) -> str:
                      "do not continue your previous message.")
     lines.append(f"Search: {sheet['search']}")
     lines.append(f"Ticket workflow this turn: {sheet['operator']}")
+    if sheet["stage"] == "answered" and sheet.get("operator_action"):
+        action = sheet["operator_action"]
+        stage = {"request_detail": "detail_requested", "show_summary": "summary_shown",
+                 "cancelled": "preparation_stopped", "declined": "preparation_stopped"}.get(action, action)
+        lines.append("After the supported answer, follow this recorded ticket interaction: "
+                     + STAGE_GUIDANCE.get(stage, "Report only the supplied workflow facts."))
     for key, label in (("issue", "Request"), ("requested_detail", "Requested detail"),
                        ("skipped", "Skipped detail"), ("ticket_number", "Ticket created, number"),
                        ("existing_ticket", "Ticket already submitted for this problem, number"),
@@ -380,7 +386,13 @@ def turn_note(sheet: TurnSheet) -> str:
     if sheet.get("queued_issue"):
         lines.append(f"Queued this turn: «{sheet['queued_issue']}»")
     if sheet.get("next_issue"):
-        lines.append(f"Next request, now offered: «{sheet['next_issue']}».")
+        if sheet.get("next_action") in (None, "offer"):
+            lines.append(f"Next request, now offered: «{sheet['next_issue']}».")
+        else:
+            stage = {"request_detail": "detail_requested", "show_summary": "summary_shown"}.get(
+                sheet["next_action"], sheet["next_action"])
+            lines.append(f"Next request, preparation already authorized: «{sheet['next_issue']}».")
+            lines.append("After the submission receipt: " + STAGE_GUIDANCE.get(stage, "Report the current pending step."))
     if sheet.get("draft"):
         lines.append(f"Ticket being prepared: {sheet['draft']}")
     if sheet.get("search_no_answer") and sheet["stage"] != "answered":

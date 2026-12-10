@@ -112,10 +112,11 @@ def test_checker_receives_authoritative_records_and_a_failed_check_sends_the_fix
     assert '"submission_succeeded": false' in payload
     assert '"OLD-1"' in payload
     assert '"required_details"' in payload
-    assert '"explicit_invitation_allowed": false' in payload
+    assert "explicit_invitation_allowed" not in payload
     with patch.object(llm, "structured", return_value=TicketActionCheck(violations=[])) as checker:
         ticket_action_guard.violations({**state, "explicit_ticket_request": True, "search_outcome": "answered"}, "x")
-    assert '"explicit_invitation_allowed": true' in checker.call_args.args[1][0].content
+    assert '"explicit_ticket_request": true' in checker.call_args.args[1][0].content
+    assert "explicit_invitation_allowed" not in checker.call_args.args[1][0].content
     # A failed check is not a passed one: the reply is unverified, so Validate sends the fixed reply.
     from ole5_chat.agent.nodes.validate import validate_node
     with patch.object(llm, "structured", side_effect=llm.ModelFailed("offline")):

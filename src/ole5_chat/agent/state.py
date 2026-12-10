@@ -41,6 +41,8 @@ class AgentState(MessagesState, total=False):
     response_packet: ResponsePacket | None
     route_reason: str | None
     explicit_ticket_request: bool
+    urgent_request: bool  # Router's decision for the request raised this turn
+    urgent_reason: str | None  # the Router's reason when urgent_request is true
     courtesy_only: bool  # the Router found the message is only a greeting, thanks, goodbye or courtesy
     
     current_request: str | None
@@ -56,9 +58,6 @@ class AgentState(MessagesState, total=False):
     ticket_result: dict | None
     ticket_operator_result: dict | None
     ticket_enquiry_result: dict | None
-    
-    manager_action: str | None
-    manager_reason: str | None
     
     answered_detail: PendingCustomerResponse | None
     reply: str | None
@@ -100,6 +99,8 @@ def initial_state(identity: Identity) -> AgentState:
         response_packet=None,
         route_reason=None,
         explicit_ticket_request=False,
+        urgent_request=False,
+        urgent_reason=None,
         courtesy_only=False,
         current_request=None,
         search_scope=None,
@@ -112,8 +113,6 @@ def initial_state(identity: Identity) -> AgentState:
         ticket_result=None,
         ticket_operator_result=None,
         ticket_enquiry_result=None,
-        manager_action=None,
-        manager_reason=None,
         answered_detail=None,
         reply=None,
         validation_outcome=None,

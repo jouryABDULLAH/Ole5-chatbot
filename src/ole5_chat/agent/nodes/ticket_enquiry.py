@@ -7,7 +7,6 @@ an empty or missing ticket."""
 
 import json
 import logging
-from datetime import datetime, timezone
 from functools import wraps
 from inspect import signature
 from typing import Annotated, Literal
@@ -16,7 +15,7 @@ from langchain.agents import create_agent
 from langchain_core.tools import tool
 from pydantic import Field
 
-from ole5_chat import llm, products, sheets, values
+from ole5_chat import llm, products, values
 from ole5_chat.agent.contracts import TicketEnquiryCompletion
 from ole5_chat.agent.prompts.ticket_enquiry import (
     ticket_enquiry_structured_prompt,
@@ -24,6 +23,7 @@ from ole5_chat.agent.prompts.ticket_enquiry import (
 )
 from ole5_chat.agent.state import AgentState
 from ole5_chat.tickets.client import TicketApiError, ticket_client
+from ole5_chat.tickets.records import customer_tickets, ticket_created_at, ticket_summary
 
 log = logging.getLogger(__name__)
 
@@ -43,37 +43,13 @@ def _definitions(state: AgentState) -> list[dict]:
     ]
 
 
-def _rows(state: AgentState) -> list[dict]:
-    """The current customer's tickets, and no one else's. The Ticket Operator's check_submitted_tickets reads them too."""
-    email = state["identity"].email.strip().casefold()
-    return [row for row in sheets.tickets() if str(row.get("customer_email") or "").strip().casefold() == email]
-
-
-def _summary(row: dict) -> dict:
-    created = _created(row)
-    return {**{key: str(row.get(key) or "") for key in ("ticket_number", "title", "product")},
-            "created_at": created.date().isoformat() if created else str(row.get("created_at") or "")}
-
-
 def _key(number) -> str:
     """Ticket numbers compare without surrounding spaces and case."""
     return str(number or "").strip().casefold()
 
 
-def _created(row: dict) -> datetime | None:
-    """The creation time as a date; None when the sheet has none or it cannot be read as a date."""
-    value = row.get("created_at")
-    if not isinstance(value, datetime):
-        try:
-            value = datetime.fromisoformat(str(value or "").strip())
-        except ValueError:
-            return None
-    # Older rows have no time zone; the chatbot writes UTC.
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-
-
 def _matches(found: list[dict]) -> str:
-    tickets = [_summary(row) for row in found]
+    tickets = [ticket_summary(row) for row in found]
     return json.dumps({"outcome": "success" if tickets else "empty", "tickets": tickets}, ensure_ascii=False)
 
 
@@ -140,10 +116,10 @@ def build_ticket_tools(state: AgentState, sink: list):
 
         Call when the customer asks for their tickets, or for their first, oldest, latest or last ticket (limit=1)."""
 
-        found = _rows(state)
+        found = customer_tickets(state["identity"].email)
         if order != "as_stored":
-            dated = sorted((row for row in found if _created(row)), key=_created, reverse=order == "newest_first")
-            found = [*dated, *(row for row in found if not _created(row))]
+            dated = sorted((row for row in found if ticket_created_at(row)), key=ticket_created_at, reverse=order == "newest_first")
+            found = [*dated, *(row for row in found if not ticket_created_at(row))]
         return _matches(found[:limit] if limit else found)
 
     @tool("find_tickets_by_title")
@@ -155,7 +131,7 @@ def build_ticket_tools(state: AgentState, sink: list):
         Call when the customer refers to a ticket by its issue, without its number."""
 
         words = text.casefold().split()
-        return _matches([row for row in _rows(state) if all(w in str(row.get("title") or "").casefold() for w in words)])
+        return _matches([row for row in customer_tickets(state["identity"].email) if all(w in str(row.get("title") or "").casefold() for w in words)])
 
     @tool("find_tickets_by_date")
     @_recorded(sink)
@@ -165,12 +141,12 @@ def build_ticket_tools(state: AgentState, sink: list):
         Call when the customer refers to a ticket by when it was created, without its number."""
 
         last = date_to or date_from
-        return _matches([row for row in _rows(state) if date_from <= str(row.get("created_at") or "")[:10] <= last])
+        return _matches([row for row in customer_tickets(state["identity"].email) if date_from <= str(row.get("created_at") or "")[:10] <= last])
 
     def with_status(row: dict | None, key: str, value: str) -> str:
         if row is None:
             return json.dumps({"outcome": "not_found", key: value}, ensure_ascii=False)
-        ticket = _summary(row)
+        ticket = ticket_summary(row)
         try:
             status = api.get(str(row["ticket_id"]))
         except (TicketApiError, OSError, KeyError) as exc:
@@ -203,7 +179,7 @@ def build_ticket_tools(state: AgentState, sink: list):
         Call when the customer provides a ticket number, or after a list or find tool returned the ticket asked about."""
 
         number = _key(ticket_number)
-        return with_status(next((row for row in _rows(state) if _key(row.get("ticket_number")) == number), None),
+        return with_status(next((row for row in customer_tickets(state["identity"].email) if _key(row.get("ticket_number")) == number), None),
                            "ticket_number", ticket_number)
 
     return [list_tickets, find_tickets_by_title, find_tickets_by_date, get_ticket]

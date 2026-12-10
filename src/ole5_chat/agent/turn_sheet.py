@@ -23,6 +23,8 @@ class TurnSheet(TypedDict):
     button: str | None             # "submit" on a Submit-button turn (input_event), else None
     search: str                     # "answered with N passages" | "no answer" | "failed" | "not run"
     search_no_answer: bool          # outcome partial or no_answer and no DIRECT passage
+    operator_action: str | None
+    next_action: str | None
     operator: str                   # what the ticket workflow did, in plain words, or "not run"
     issue: str | None
     requested_detail: str | None
@@ -139,11 +141,13 @@ def build_turn_sheet(state: AgentState, language: str) -> TurnSheet:
                       'This is not "no answer".') if outcome == "failed"
                 else "no answer" if outcome in {"partial", "no_answer"} else "not run"),
         search_no_answer=outcome in {"partial", "no_answer"} and not direct,
+        operator_action=action,
+        next_action=op.get("next_action"),
         operator=("found no ticket summary waiting to be sent; nothing was submitted"
                   if result.get("nothing_to_submit") else OPERATOR_FACT.get(action, "not run")),
         # Only the request the workflow acted on this turn; a request merely waiting is on the current-request line.
         issue=op.get("issue"),
-        requested_detail=_detail(state, op.get("requested_detail"), language),
+        requested_detail=_detail(state, op.get("next_requested_detail") or op.get("requested_detail"), language),
         first_detail=action == "request_detail" and all(
             value is None for value in (draft.get("required") or {}).values()),
         skipped=", ".join(f"{s.get('item')} ({s.get('value')})" for s in op.get("skipped") or []) or None,

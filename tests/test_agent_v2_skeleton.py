@@ -1,6 +1,7 @@
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from unittest.mock import patch
 
+from ole5_chat import sheets
 from ole5_chat.agent.contracts import manager_schema, router_schema
 from ole5_chat.agent.context import previous_assistant_message, router_context
 from ole5_chat.agent.graph import after_router, build
@@ -14,7 +15,7 @@ from ole5_chat.agent.prompts.router import router_prompt
 from ole5_chat.agent.prompts.respond import turn_note
 from ole5_chat.agent.turn_sheet import build_turn_sheet
 from ole5_chat.agent.state import AgentState
-from ole5_chat.agent.contracts import OperatorCompletion, PendingCustomerResponse, TicketEnquiryCompletion
+from ole5_chat.agent.contracts import PendingCustomerResponse, TicketEnquiryCompletion
 from ole5_chat.tickets.submit import SubmitRefused
 from ole5_chat.identity import Identity
 
@@ -71,7 +72,7 @@ def test_router_prompt_labels_latest_message_and_pending_context():
 def test_router_node_writes_decision_fields():
     state = _state([HumanMessage(content="How do I export a report?")])
     decision = type("Decision", (), {
-        "intent": "question", "next_target": "search", "explicit_ticket_request": False,
+        "intent": "question", "next_target": "search", "explicit_ticket_request": False, "urgent_request": False,
         "reason": "Product question needs knowledge search.",
     })()
     with patch("ole5_chat.agent.nodes.router.llm.structured", return_value=decision):
@@ -81,6 +82,8 @@ def test_router_node_writes_decision_fields():
         "next_target": "search",
         "route_reason": "Product question needs knowledge search.",
         "explicit_ticket_request": False,
+        "urgent_request": False,
+        "urgent_reason": None,  # since 2026-11-24: the Router's reason, kept for urgent tickets
         "courtesy_only": False,  # since 2026-11-18: only an other message can be courtesy alone
         "pending_before_worker": None,  # the step the message answered, for the return pass
     }
@@ -103,7 +106,7 @@ def test_router_dispatches_search_result_to_the_next_owner():
     state = _state([HumanMessage(content="Can it translate text?")])
     state.update(intent="question", search_result={"outcome": "partial", "references": []}, search_outcome="partial")
     decision = type("Decision", (), {
-        "intent": "question", "next_target": "ticket_operator", "explicit_ticket_request": False,
+        "intent": "question", "next_target": "ticket_operator", "explicit_ticket_request": False, "urgent_request": False,
         "reason": "Search was partial; ticket handling should continue.",
     })()
     with patch("ole5_chat.agent.nodes.router.llm.structured", return_value=decision):
@@ -116,7 +119,7 @@ def test_router_builds_response_packet_after_worker_result():
     state = _state([HumanMessage(content="Can it translate text?")])
     state.update(intent="question", ticket_operator_result={"action": "register_issue"}, manager_action="register_issue")
     decision = type("Decision", (), {
-        "intent": "needs_ticket", "next_target": "respond", "explicit_ticket_request": False,
+        "intent": "needs_ticket", "next_target": "respond", "explicit_ticket_request": False, "urgent_request": False,
         "reason": "Ticket Operator completed the authorized action.",
     })()
     with patch("ole5_chat.agent.nodes.router.llm.structured", return_value=decision):
@@ -131,7 +134,7 @@ def test_other_route_does_not_rehydrate_stale_ticket_result():
     state.update(intent="other", manager_action="submit",
                  ticket_result={"submission_succeeded": False})
     decision = type("Decision", (), {
-        "intent": "other", "next_target": "respond", "explicit_ticket_request": False,
+        "intent": "other", "next_target": "respond", "explicit_ticket_request": False, "urgent_request": False,
         "courtesy_only": False,  # the Router decision has this field since 2026-11-18
         "reason": "Prompt-injection request is outside scope.",
     })()
@@ -150,7 +153,7 @@ def test_router_updates_current_intent_when_selecting_next_target():
     state = _state([HumanMessage(content="How do I export a report?")])
     state["intent"] = "other"
     decision = type("Decision", (), {
-        "intent": "question", "next_target": "search", "explicit_ticket_request": False,
+        "intent": "question", "next_target": "search", "explicit_ticket_request": False, "urgent_request": False,
         "reason": "Follow-up needs knowledge search.",
     })()
     with patch("ole5_chat.agent.nodes.router.llm.structured", return_value=decision):
@@ -205,8 +208,7 @@ def test_finalize_keeps_the_last_answer_evidence_after_a_partial_search():
 def test_operator_registers_issue_and_opens_offer_pending_state(model, operator_model):
     state = _state([HumanMessage(content="The archive button does not work")])
     state.update(intent="needs_ticket")
-    operator_model.call("manage_issues", operation="register", description="The archive button does not work")
-    model.add(OperatorCompletion(action="offer", reason="New issue."))
+    operator_model.call("register_request", description="The archive button does not work")
     result = ticket_operator_node(state)
     assert result["active_issue"]["description"] == "The archive button does not work"
     assert result["pending_customer_response"].kind == "offer"
@@ -216,8 +218,7 @@ def test_operator_registers_issue_and_opens_offer_pending_state(model, operator_
 def test_operator_offer_after_unanswered_search_tells_respond_nothing_was_found(model, operator_model):
     state = _state([HumanMessage(content="Can the system translate correspondence automatically?")])
     state.update(intent="question", search_outcome="partial", current_references=[{"relation": "INFERENTIAL"}])
-    operator_model.call("manage_issues", operation="register", description="Automatic translation of correspondence")
-    model.add(OperatorCompletion(action="offer", reason="No supported answer."))
+    operator_model.call("register_request", description="Automatic translation of correspondence")
     result = ticket_operator_node(state)
     assert result["pending_customer_response"].kind == "offer"
     sheet = build_turn_sheet({**state, **result}, "en")
@@ -229,8 +230,7 @@ def test_operator_decline_clears_active_offer(model, operator_model):
     state = _state([AIMessage(content="Would you like a ticket?"), HumanMessage(content="No")])
     issue = {"id": "issue-1", "description": "Archive button fails", "source": "no_answer", "urgent": False}
     state.update(active_issue=issue, pending_customer_response=PendingCustomerResponse(kind="offer", issue_id="issue-1"))
-    operator_model.call("manage_issues", operation="cancel_preparation", issue_id="issue-1")
-    model.add(OperatorCompletion(action="declined", reason="Customer declined."))
+    operator_model.call("cancel_preparation")
     result = ticket_operator_node(state)
     assert result["active_issue"] is None
     assert result["pending_customer_response"] is None
@@ -250,8 +250,7 @@ def _summary_state(draft):
 
 def test_operator_submit_failure_preserves_summary(model, operator_model):
     state = _summary_state({"product": "Ole5", "required": {}, "missing": []})
-    operator_model.call("submit_ticket", issue_id="issue-1", draft_version=1)
-    model.add(OperatorCompletion(action="submission_failed", reason="The ticket service refused it."))
+    operator_model.call("confirm_submission")
     with patch("ole5_chat.tickets.submit.submit", side_effect=SubmitRefused("service refused")),          patch("ole5_chat.tickets.client.ticket_client", return_value=object()):
         result = ticket_operator_node(state)
     assert result["ticket_result"]["submission_requested"] is True
@@ -266,8 +265,7 @@ def test_operator_submit_success_records_ticket_and_clears_active_issue(model, o
         "reason": "Archive button fails", "priority": "P3", "title": "Archive button fails",
         "summary": "The archive button fails.", "classified": True, "required": {}, "missing": [],
     })
-    operator_model.call("submit_ticket", issue_id="issue-1", draft_version=1)
-    model.add(OperatorCompletion(action="submitted", reason="Created."))
+    operator_model.call("confirm_submission")
     with patch("ole5_chat.tickets.submit.submit", return_value=({"ticket_number": "T1", "ticket_id": "1", "created_at": "now"}, [])),          patch("ole5_chat.tickets.client.ticket_client", return_value=object()):
         result = ticket_operator_node(state)
     assert result["ticket_result"]["submission_succeeded"] is True
@@ -286,7 +284,7 @@ def test_submit_button_calls_submit_tool_without_creating_operator_agent(model, 
     with patch("ole5_chat.tickets.submit.submit", return_value=(
             {"ticket_number": "T1", "ticket_id": "1", "created_at": "now"}, [])), \
             patch("ole5_chat.tickets.client.ticket_client", return_value=object()), \
-            patch("ole5_chat.agent.nodes.ticket_operator.create_agent", side_effect=AssertionError("agent created")):
+            patch("ole5_chat.agent.nodes.ticket_operator.llm.tool_client", side_effect=AssertionError("agent created")):
         result = ticket_operator_node(state)
     assert result["ticket_result"]["submission_succeeded"] is True
     assert result["ticket_operator_result"]["action"] == "submitted"
@@ -299,21 +297,21 @@ def test_submit_button_refusal_keeps_summary_and_does_not_call_ticket_api(model,
     state["draft_version"] = 2
     with patch("ole5_chat.tickets.submit.submit", side_effect=AssertionError("API called")), \
             patch("ole5_chat.tickets.client.ticket_client", return_value=object()), \
-            patch("ole5_chat.agent.nodes.ticket_operator.create_agent", side_effect=AssertionError("agent created")):
+            patch("ole5_chat.agent.nodes.ticket_operator.llm.tool_client", side_effect=AssertionError("agent created")):
         result = ticket_operator_node(state)
-    assert result["ticket_result"]["submission_succeeded"] is False
+    assert result["ticket_operator_result"]["action"] == "workflow_failed"
     assert result["pending_customer_response"].kind == "summary"
     assert result["summary_shown"] is True
 
 
-def test_interpreter_failure_after_submit_still_reports_the_created_ticket(model, operator_model):
+def test_submit_reports_receipt_without_a_result_interpreter(model, operator_model):
     state = _summary_state({
         "product": "Ole5", "queue": "General Support", "type": "Bug", "subtype": "Other",
         "reason": "Archive button fails", "priority": "P3", "title": "Archive button fails",
         "summary": "The archive button fails.", "classified": True, "required": {}, "missing": [],
     })
-    operator_model.call("submit_ticket", issue_id="issue-1", draft_version=1)
-    # No OperatorCompletion is scripted, so the interpreter fails.
+    operator_model.call("confirm_submission")
+    # Submission facts need no model interpretation.
     with patch("ole5_chat.tickets.submit.submit", return_value=({"ticket_number": "T1", "ticket_id": "1", "created_at": "now"}, [])), \
          patch("ole5_chat.tickets.client.ticket_client", return_value=object()):
         result = ticket_operator_node(state)
@@ -328,7 +326,7 @@ def test_tool_agent_crash_after_cancel_keeps_the_cancel_and_offers_the_next_issu
     state.update(active_issue={"id": "issue-1", "description": "Archive button fails"},
                  pending_issues=[{"id": "issue-2", "description": "Export fails"}],
                  pending_customer_response=PendingCustomerResponse(kind="offer", issue_id="issue-1"))
-    operator_model.call("manage_issues", operation="cancel_preparation", issue_id="issue-1")
+    operator_model.call("cancel_preparation")
     operator_model.fail(RuntimeError("connection lost"))
     result = ticket_operator_node(state)
     assert result["active_issue"]["id"] == "issue-2"
@@ -337,8 +335,8 @@ def test_tool_agent_crash_after_cancel_keeps_the_cancel_and_offers_the_next_issu
     assert result["ticket_operator_result"]["cancelled_issue"] == "Archive button fails"
 
 
-def test_interpreter_failure_with_no_tool_step_is_a_workflow_failure_and_keeps_the_pending_step(model, operator_model):
-    # Was clarify. The interpreter failing is an internal fault, not an unclear customer reply.
+def test_no_tool_step_is_a_workflow_failure_and_keeps_the_pending_step(model, operator_model):
+    # Missing workflow work is an internal fault, not an unclear customer reply.
     state = _state([AIMessage(content="Would you like a ticket?"), HumanMessage(content="Hmm")])
     state.update(active_issue={"id": "issue-1", "description": "Archive button fails"},
                  pending_customer_response=PendingCustomerResponse(kind="offer", issue_id="issue-1"))
@@ -366,7 +364,7 @@ def test_ticket_status_lookup_returns_authorized_data():
 
     completion = TicketEnquiryCompletion(action="lookup_status", reason="Customer asks for current status.",
                                          selected_ticket_numbers=["T1"])
-    with patch.object(ticket_enquiry.sheets, "tickets", return_value=rows),          patch.object(ticket_enquiry, "ticket_client") as client,          patch.object(ticket_enquiry, "run_ticket_tool_agent", side_effect=tool_agent),          patch.object(ticket_enquiry.llm, "structured", return_value=completion):
+    with patch.object(sheets, "tickets", return_value=rows),          patch.object(ticket_enquiry, "ticket_client") as client,          patch.object(ticket_enquiry, "run_ticket_tool_agent", side_effect=tool_agent),          patch.object(ticket_enquiry.llm, "structured", return_value=completion):
         client.return_value.get.return_value = {"state": "open"}
         result = ticket_enquiry_node(state)
     enquiry = result["ticket_enquiry_result"]

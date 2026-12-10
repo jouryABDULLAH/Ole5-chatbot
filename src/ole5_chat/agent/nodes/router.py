@@ -46,9 +46,10 @@ def _response_packet(state: AgentState) -> dict:
 def _return_pass(state: AgentState) -> dict:
     """After a worker: route its result from the worker's recorded outcome, without a model call. The message is not
     classified again, so it cannot be sent to a worker a second time as if it were new; the first pass's intent
-    stays. Search with no or a partial answer goes to the Ticket Operator; every other result goes to Respond."""
+    stays. Unresolved Search and answered explicit ticket requests go to Ticket Operator."""
     outcome = (state.get("search_result") or {}).get("outcome") or state.get("search_outcome")
-    if state["last_worker"] == "search" and outcome in {"partial", "no_answer"}:
+    if state["last_worker"] == "search" and (outcome in {"partial", "no_answer"}
+            or (outcome == "answered" and state.get("explicit_ticket_request"))):
         target, reason = "ticket_operator", f"Search outcome {outcome}: the Ticket Operator handles the request."
     else:
         target, reason = "respond", f"The {state['last_worker']} result goes to Respond."
@@ -77,6 +78,8 @@ def router_node(state: AgentState) -> dict:
             "next_target": "respond",
             "route_reason": "Router could not classify the latest message safely.",
             "explicit_ticket_request": False,
+            "urgent_request": False,
+            "urgent_reason": None,
         }
         update["response_packet"] = _response_packet({**state, **update})
         return update
@@ -89,6 +92,9 @@ def router_node(state: AgentState) -> dict:
         "next_target": router_result.next_target,
         "route_reason": router_result.reason,
         "explicit_ticket_request": router_result.explicit_ticket_request,
+        "urgent_request": router_result.urgent_request,
+        # Kept apart from route_reason, which the return pass overwrites; the ticket's internal note uses it.
+        "urgent_reason": router_result.reason if router_result.urgent_request else None,
         # Only an other message can be courtesy alone; it lets Validate skip checks a greeting does not need.
         "courtesy_only": router_result.intent == "other" and router_result.courtesy_only,
     }

@@ -52,6 +52,7 @@ class RouterDecision(BaseModel):
     intent: Literal["question", "pending_response", "ticket_enquiry", "needs_ticket", "other"]
     next_target: Literal["search", "ticket_operator", "ticket_enquiry", "respond"]
     explicit_ticket_request: bool
+    urgent_request: bool = Field(default=False, description="The current request meets a configured urgent situation; never inherit urgency from an unrelated active issue.")
     courtesy_only: bool = Field(default=False, description=COURTESY_ONLY)
     reason: str
 
@@ -62,6 +63,7 @@ class RouterDecisionWithoutPending(BaseModel):
     intent: Literal["question", "ticket_enquiry", "needs_ticket", "other"]
     next_target: Literal["search", "ticket_operator", "ticket_enquiry", "respond"]
     explicit_ticket_request: bool
+    urgent_request: bool = Field(default=False, description="The current request meets a configured urgent situation; never inherit urgency from an unrelated active issue.")
     courtesy_only: bool = Field(default=False, description=COURTESY_ONLY)
     reason: str
 
@@ -93,22 +95,6 @@ class TicketEnquiryCompletion(BaseModel):
     reason: str
     selected_ticket_numbers: list[str] = []
     clarification_question: str | None = None
-
-
-class OperatorCompletion(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    action: Literal[
-        "offer", "request_detail", "show_summary", "declined", "cancelled",
-        "queued", "submitted", "submission_failed", "clarify", "already_submitted",
-        # An internal fault left no valid next step. clarify is only for a customer reply that cannot be read.
-        "workflow_failed",
-    ]
-    reason: str
-    issue_id: str | None = None
-    requested_detail: str | None = None
-    existing_ticket: str | None = None  # already_submitted: the number of the ticket that has this problem
-    clarification_question: str | None = None  # clarify: the one question that settles how to read the reply
 
 
 class SentenceVerdict(BaseModel):

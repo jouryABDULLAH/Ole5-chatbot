@@ -14,7 +14,7 @@ from ole5_chat import products
 log = logging.getLogger(__name__)
 
 FACTS = (
-    "manager_action", "ticket_result", "ticket_enquiry_result", "last_lookup", "created_tickets",
+    "ticket_result", "ticket_enquiry_result", "last_lookup", "created_tickets",
     "active_issue", "pending_customer_response", "summary_shown", "ticket_draft",
     "explicit_ticket_request", "search_outcome", "intent", "last_worker", "ticket_operator_result",
 )
@@ -45,7 +45,7 @@ date or duration; saying the team will reply, with none of these, is not one.
 - Verify new ticket creation ONLY if:
   - {ticket_result}.submission_succeeded = true
   - {ticket_result}.ticket.ticket_number exists
-- {manager_action} = submit alone is NOT proof of success.
+- {ticket_operator_result}.action = submitted alone is NOT proof of success.
 - Offers, preparation, and summaries do NOT imply creation.
 - Historical creation claims must match actual {created_tickets} or an approved {ticket_enquiry_result}.
 - An unrelated old ticket does NOT prove creation of a new ticket for the current issue.
@@ -69,8 +69,7 @@ Decide in two steps, in this order.
 Step 1. Is the sentence one of these three acts? Use the definitions, including what each is not.
 - Offer: a yes-or-no question whether to open or prepare a ticket now («هل تريد فتح تذكرة؟»).
   Not an offer: saying the assistant can open tickets; asking the customer what their problem is, even "so that I
-  can open a ticket" («ما هي المشكلة التي تواجهك حتى أفتح لك تذكرة؟»); the conditional invitation of the Explicit
-  Ticket Request Exception in section 6, when explicit_invitation_allowed is true.
+  can open a ticket" («ما هي المشكلة التي تواجهك حتى أفتح لك تذكرة؟»); a general explanation of the ticket process.
 - Detail request: asks for one of the product's required ticket details. They are listed in required_details in the
   payload (such as a page, an error text, a start time).
   Not a detail request: asking what the problem is or what the customer needs, whatever they said before. That is
@@ -106,19 +105,9 @@ Allow:
 Allow:
 - Greetings, product answers, and questions.
 - Honest uncertainty or corrections.
-- Conditional future invitations authorized below.
-
-### Explicit Ticket Request Exception
-The payload's explicit_invitation_allowed is true when the customer asked for a ticket and the product answer was
-found ({explicit_ticket_request} = true and {search_outcome} = answered).
-
-When it is true, allow a brief invitation AFTER the product answer that asks the customer to say if the problem
-continues, so that ticket preparation can proceed. The invitation is conditional on the customer's next message: it
-claims no ticket, no preparation under way and no support action, so it is not flagged under any section, and it
-needs no {ticket_operator_result} or {pending_customer_response}.
-
-This exception does NOT authorize an immediate ticket offer or a question asking whether to open a ticket now.
-When explicit_invitation_allowed is false, such an invitation is an unauthorized offer.
+- After a supported product answer, a ticket offer authorized by {ticket_operator_result}.action = offer
+  or the corresponding {pending_customer_response}. An explicit ticket request alone is not proof of an offer,
+  preparation, or submission. Use the actual workflow facts, including existing-ticket and queued matches.
 
 ## 7. Examples
 Allowed:
@@ -188,10 +177,7 @@ def violations(state: dict, reply: str) -> list[TicketViolation] | None:
     facts.update(reply=reply, conversation=[{"role": m.type, "text": str(m.content)}
                                            for m in state.get("messages", [])],
                  support_hours=config.support_hours, support_channel=config.support_channel,
-                 reply_channel=config.reply_channel, required_details=config.required_labels,
-                 # Worked out here so the check reads one fact instead of combining two.
-                 explicit_invitation_allowed=bool(state.get("explicit_ticket_request"))
-                 and state.get("search_outcome") == "answered")
+                 reply_channel=config.reply_channel, required_details=config.required_labels)
     try:
         result = llm.structured(
             ACTION_RULES + llm.schema_text(TicketActionCheck),

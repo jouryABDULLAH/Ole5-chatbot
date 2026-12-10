@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 from langchain_core.messages import HumanMessage
 
+from ole5_chat import sheets
 from ole5_chat.agent.contracts import TicketEnquiryCompletion
 from ole5_chat.agent.nodes import ticket_enquiry
 from ole5_chat.agent.nodes.ticket_enquiry import build_ticket_tools, ticket_enquiry_node
@@ -45,7 +46,7 @@ def _interpreted(model) -> bool:
 
 @pytest.fixture
 def rows():
-    with patch.object(ticket_enquiry.sheets, "tickets", return_value=ROWS):
+    with patch.object(sheets, "tickets", return_value=ROWS):
         yield
 
 
@@ -107,7 +108,7 @@ def test_tool_agent_failing_before_any_result_is_lookup_failed(model, operator_m
 
 def test_unreadable_sheet_for_the_oldest_ticket_is_lookup_failed_not_no_tickets(model, operator_model, api):
     operator_model.call("list_tickets", order="oldest_first", limit=1)
-    with patch.object(ticket_enquiry.sheets, "tickets", side_effect=OSError("sheet locked")):
+    with patch.object(sheets, "tickets", side_effect=OSError("sheet locked")):
         result = _run("What is my oldest ticket?")
     assert result["action"] == "lookup_failed"
     assert "list_tickets failed" in result["error"]
@@ -273,7 +274,7 @@ def test_another_customers_ticket_is_not_found(model, operator_model, rows, api)
 
 def test_no_tickets_is_empty_only_after_a_successful_list(model, operator_model, api):
     operator_model.call("list_tickets")
-    with patch.object(ticket_enquiry.sheets, "tickets", return_value=[]):
+    with patch.object(sheets, "tickets", return_value=[]):
         result = _run("Show my tickets")
     assert not _interpreted(model)  # nothing returned: nothing to choose (2026-11-23)
     assert result["action"] == "lookup_status" and result["outcome"] == "empty"

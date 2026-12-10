@@ -1,6 +1,6 @@
 from ole5_chat.support_core.detail_display import align_details
 from ole5_chat.support_core.state import TicketDraft
-from ole5_chat.agent.tools.ticket_operator import _confirmed_changes
+from ole5_chat.agent.ticket_workflow import _confirmed_changes
 
 
 LABELS = {'page': {'ar': 'اسم الصفحة', 'en': 'the page name'}}

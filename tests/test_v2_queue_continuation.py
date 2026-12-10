@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from ole5_chat import llm
 from ole5_chat.support_core.state import TicketDraft
 from ole5_chat.agent.graph import build
-from ole5_chat.agent.contracts import (OperatorCompletion, PendingCustomerResponse, RouterDecision,
+from ole5_chat.agent.contracts import (PendingCustomerResponse, RouterDecision,
                                       RouterDecisionWithoutPending)
 from ole5_chat.agent.state import initial_state
 from ole5_chat.identity import Identity
@@ -34,15 +34,11 @@ def test_queue_moves_on_after_operator(model, operator_model, kind, action, next
         draft_version=1, summary_delivered_version=1 if kind == "summary" else None,
     )
     if action == "submit":
-        operator_model.call("submit_ticket", issue_id="issue-1", draft_version=1)
-        model.add(OperatorCompletion(action="submitted", reason="Created."))
+        operator_model.call("confirm_submission")
     else:
         model.add(RouterDecision(intent="pending_response", next_target="ticket_operator",
                                  explicit_ticket_request=False, reason=action))
-        operator_model.call("manage_issues", operation="cancel_preparation", issue_id="issue-1")
-        stopped = "declined" if action == "decline" else "cancelled"
-        model.add(OperatorCompletion(action=stopped if next_kind == "empty" else "offer", reason=action,
-                                     issue_id=None if next_kind == "empty" else "issue-2"))
+        operator_model.call("cancel_preparation")
     notes = []
 
     def writer(messages, temperature=0):
@@ -57,7 +53,7 @@ def test_queue_moves_on_after_operator(model, operator_model, kind, action, next
     assert sum(schema in (RouterDecision, RouterDecisionWithoutPending)
                for schema, _ in model.calls) == (0 if action == "submit" else 1)
     # The return pass routes in code (2026-11-18): the only model calls are the Router's first pass, the Operator's
-    # interpretation and the checks.
+    # tool calls and the checks.
     assert all(schema.__name__ != "ReturnDecision" for schema, _ in model.calls)
     assert len(result["created_tickets"]) == (1 if action == "submit" else 0)
     # Urgency does not bypass consent for the next queued request. Preparation starts only after acceptance.
